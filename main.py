@@ -14,7 +14,10 @@ from starlette.datastructures import MutableHeaders
 from starlette.formparsers import MultiPartParser
 
 import api
-from core import admin, auth, generator, health, sessions, storage, sharing, transfer, vault
+import dataclasses
+
+from core import ad, admin, auth, generator, health, sessions, storage, sharing, transfer, vault
+from core.config import env_int
 
 
 # ========== Config ==========
@@ -95,6 +98,35 @@ if len(STORAGE_SECRET) < STORAGE_SECRET_MIN_LENGTH:
 # OFF by default: on a public install it would reveal who has an account.
 USER_DIRECTORY = os.environ.get("USER_DIRECTORY", "false").strip().lower() in ("1", "true", "yes", "on")
 
+# Activity log entries older than this many days are deleted (at startup and once a day)
+AUDIT_RETENTION_DAYS = env_int("AUDIT_RETENTION_DAYS", 90, minimum=7, maximum=3650)
+
+# Active Directory sign-in (false = local accounts only). The domain password only lets people in;
+# their master password still unlocks the vault.
+AD_ENABLED = os.environ.get("AD_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+AD_CONFIG = None
+if AD_ENABLED:
+    _ad_settings = {name: os.environ.get(name, "").strip() for name in (
+        "AD_SERVER", "AD_BASE_DN", "AD_BIND_USER", "AD_BIND_PASSWORD", "AD_CA_CERT", "AD_REQUIRED_GROUP")}
+    _missing = [name for name, value in _ad_settings.items() if not value]
+    if _missing:
+        raise RuntimeError("AD_ENABLED=true, but these settings are missing: " + ", ".join(_missing))
+    if not Path(_ad_settings["AD_CA_CERT"]).is_file():
+        raise RuntimeError(f"AD_CA_CERT file not found: {_ad_settings['AD_CA_CERT']}\n"
+                           "It must be the CA certificate that signed the domain controller's LDAPS certificate.")
+    AD_CONFIG = ad.ADConfig(
+        server=_ad_settings["AD_SERVER"],
+        base_dn=_ad_settings["AD_BASE_DN"],
+        bind_user=_ad_settings["AD_BIND_USER"],
+        bind_password=_ad_settings["AD_BIND_PASSWORD"],
+        ca_cert=_ad_settings["AD_CA_CERT"],
+        required_group=_ad_settings["AD_REQUIRED_GROUP"],
+    )
+    del _ad_settings
+
+# Name people know the organization by, shown on the sign-in choice (AD only). Trimmed, 40 characters at most.
+AD_DISPLAY_NAME = os.environ.get("AD_DISPLAY_NAME", "Organization").strip()[:40].strip() or "Organization"
+
 # ========== Branding ==========
 
 # The app's name in two parts: a plain part and a part drawn in the green gradient.
@@ -142,13 +174,31 @@ def setup_database() -> None:
         promoted = admin.bootstrap_admin(db_connection)
         if promoted:
             print(f"{APP_FULL_NAME}: no admin account found. '{promoted}' is now the admin.")
+        # Drop activity entries past the retention period
+        storage.delete_old_audit(db_connection, AUDIT_RETENTION_DAYS)
     finally:
         db_connection.close()     # always close, even if create_tables fails
 
 setup_database()
 
+
+def prune_audit_log() -> None:
+    # Same cleanup as at startup, for servers that run for days
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        storage.delete_old_audit(db_connection, AUDIT_RETENTION_DAYS)
+    finally:
+        db_connection.close()
+
+
+async def _daily_audit_cleanup():
+    await run.io_bound(prune_audit_log)
+
+# Once a day while the app runs (the startup run above covers day one)
+app.timer(24 * 60 * 60, _daily_audit_cleanup, immediate=False)
+
 # JSON API for the browser extension (/api/v1)
-api.setup(DB_PATH)
+api.setup(DB_PATH, AD_CONFIG, AD_DISPLAY_NAME)
 app.include_router(api.router)
 
 def _brand(size_classes: str):
@@ -213,6 +263,39 @@ def do_login(email: str, password: str, ip_address: str):
         db_connection.close()
 
 
+def do_ad_verify(login_value: str, domain_password: str, ip_address: str):
+    # Step 1: AD checks the domain password → an ADProof (never the password).
+    # Raises auth.ADSetupRequired (with .proof) on a first sign-in.
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return auth.ad_verify(db_connection, login_value, domain_password, ip_address, AD_CONFIG)
+    finally:
+        db_connection.close()
+
+
+def do_ad_unlock(proof, master_password: str, ip_address: str):
+    # Step 2: the master password unlocks the vault. AD was asked moments ago (step 1, at most 5 minutes).
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return auth.ad_unlock(db_connection, proof, master_password, ip_address, AD_CONFIG, recheck_ad=False)
+    finally:
+        db_connection.close()
+
+
+def do_ad_create_account(proof, master_password: str, ip_address: str):
+    # First AD sign-in: create the account (AD is asked again), then sign in.
+    # Returns (Session, recovery code, email). The code is shown once and never stored.
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        user_id, code = auth.ad_create_account(db_connection, proof, master_password, ip_address, AD_CONFIG)
+        signed_in = dataclasses.replace(proof, user_id=user_id, domain_password_hash=None)
+        session = auth.ad_unlock(db_connection, signed_in, master_password, ip_address, AD_CONFIG, recheck_ad=False)
+        profile = auth.get_profile(db_connection, user_id) or {"email": ""}
+        return session, code, profile["email"]
+    finally:
+        db_connection.close()
+
+
 def do_register(username: str, email: str, password: str, ip_address: str):
     # Opens its own connection, registers, always closes
     db_connection = storage.db_connect(DB_PATH)
@@ -230,14 +313,22 @@ def do_create_recovery_code(user_id: str, password: str):
         db_connection.close()
 
 
-def do_recover_account(email: str, code: str, new_password: str, ip_address: str):
+def do_recover_account(email: str, code: str, new_password: str, ip_address: str,
+                       domain_password: str | None = None):
+    # domain_password set → a domain account: email is the domain username, and AD checks the password
     db_connection = storage.db_connect(DB_PATH)
     try:
-        new_code = auth.recover_account(db_connection, email, code, new_password, ip_address)
+        new_code = auth.recover_account(db_connection, email, code, new_password, ip_address,
+                                        ad_config=AD_CONFIG, domain_password=domain_password)
         # The password was reset, so end every session this account had (web and extension)
         user = storage.get_user_by_email(db_connection, email)
         if user is not None:
             sessions.destroy_user(user["user_id"])
+        else:
+            # Domain accounts usually type their domain username instead of the email
+            user_id = storage.get_user_id_by_username(db_connection, email.strip())
+            if user_id is not None:
+                sessions.destroy_user(user_id)
         return new_code
     finally:
         db_connection.close()
@@ -503,6 +594,15 @@ def do_import_rows(session, vault_id: str, rows: list[dict]) -> int:
         db_connection.close()
 
 
+def load_is_ad_account(session) -> bool:
+    # True if this account's name, email, and password come from Active Directory
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return auth.is_ad_account(db_connection, session.user_id)
+    finally:
+        db_connection.close()
+
+
 def load_is_admin(session) -> bool:
     # True only for an active admin (checked in the database, not from the Session)
     db_connection = storage.db_connect(DB_PATH)
@@ -521,14 +621,30 @@ def load_registration_open() -> bool:
         db_connection.close()
 
 
-def load_admin_data(session):
-    # Account info, the sign-up setting, and recent activity. Never vault data.
-    # core/admin.py raises PermissionError for anyone who isn't an active admin.
+# The admin page's loaders: account info, the sign-up setting, and activity. Never vault data.
+# core/admin.py raises PermissionError for anyone who isn't an active admin.
+def load_admin_users(session, search: str, page: int, per_page: int):
+    # One page of accounts → (rows, total)
     db_connection = storage.db_connect(DB_PATH)
     try:
-        return (admin.list_users(db_connection, session),
-                admin.get_registration_open(db_connection, session),
-                admin.list_activity(db_connection, session, 200))
+        return admin.list_users(db_connection, session, search, page, per_page)
+    finally:
+        db_connection.close()
+
+
+def load_admin_registration(session) -> bool:
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return admin.get_registration_open(db_connection, session)
+    finally:
+        db_connection.close()
+
+
+def load_admin_activity(session, category: str, page: int, per_page: int):
+    # One page of activity → (rows, total)
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return admin.list_activity(db_connection, session, category, page, per_page)
     finally:
         db_connection.close()
 
@@ -577,15 +693,7 @@ def logout():
     # Drop the Session from memory and forget the token in the browser
     token = app.storage.user.pop("token", None)
     if token:
-        session = sessions.get(token)
         sessions.destroy(token)
-        if session is not None:
-            # Activity log entry (no IP here: this runs from a button, not a request)
-            db_connection = storage.db_connect(DB_PATH)
-            try:
-                auth.record_logout(db_connection, session.user_id, via="web")
-            finally:
-                db_connection.close()
     ui.navigate.to("/login")
 
 
@@ -1046,6 +1154,13 @@ def _apply_theme():
                 .gk-show-mobile { display: inline-flex !important; }
                 .gk-seg { display: flex; width: 100%; }
                 .gk-seg-btn { flex: 1 1 auto; padding: 10px 12px; font-size: 14px; }
+            }
+
+            /* ===== Admin cards: the list scrolls inside the card, so the page stays short ===== */
+            .gk-scroll-area { max-height: 560px; overflow-y: auto; overflow-x: auto; }
+            .gk-scroll-area > * { min-width: 340px; }
+            @media (max-width: 767px) {
+                .gk-scroll-area { max-height: 60vh; }
             }
 
             /* ===== Segmented switch (same as the website's view switcher) ===== */
@@ -2212,6 +2327,65 @@ def vaults_page():
         _mobile_credit()
 
 
+def _sign_in_choice() -> str:
+    # The last choice in this browser: "domain" (the AD tab, the default) or "local"
+    choice = app.storage.user.get("sign_in_choice", "domain")
+    return choice if choice in ("domain", "local") else "domain"
+
+
+def _ad_choice_switch(mode: dict, on_switch):
+    # "<AD_DISPLAY_NAME> account" / "<APP_FULL_NAME> account", with one line that explains the choice.
+    # The choice is remembered in this browser (a preference only, never a username or password).
+    explain = {
+        "domain": f"Use the username and password you use to sign in to {AD_DISPLAY_NAME} computers.",
+        "local": f"For accounts made directly in {APP_FULL_NAME} with an email address.",
+    }
+
+    def set_mode(e):
+        mode["value"] = e.value
+        app.storage.user["sign_in_choice"] = e.value
+        explanation.set_text(explain[e.value])
+        on_switch(e.value)
+
+    with ui.column().classes("w-full gap-0") as box:
+        with ui.element("div").classes("mt-8"):
+            _segmented({"domain": f"{AD_DISPLAY_NAME} account", "local": f"{APP_FULL_NAME} account"},
+                       mode["value"], set_mode)
+        explanation = ui.label(explain[mode["value"]]).classes("text-sm text-slate-500 mt-3")
+    return box
+
+
+def _ad_sign_in_fields(with_master: bool, on_enter=None):
+    # Username, "<AD_DISPLAY_NAME> password", and (on sign-in) Master password, each with its hint.
+    # Returns (box, username, org password, master password or None).
+    with ui.column().classes("w-full gap-0") as box:
+        ui.label("Username").classes("gk-field-label mt-5")
+        username = ui.input(placeholder="e.g. maria or maria@yourdomain").props("outlined") \
+            .classes("gk-login-input w-full")
+        with username.add_slot("prepend"):
+            ui.icon("person_outline").classes("text-slate-600")
+
+        ui.label(f"{AD_DISPLAY_NAME} password").classes("gk-field-label mt-5")
+        org_pw = ui.input(password=True, password_toggle_button=True).props("outlined") \
+            .classes("gk-login-input w-full")
+        with org_pw.add_slot("prepend"):
+            ui.icon("domain").classes("text-slate-600")
+        ui.label(f"The same one you use on {AD_DISPLAY_NAME} computers.").classes("text-xs text-slate-500 mt-2")
+
+        master_pw = None
+        if with_master:
+            ui.label("Master password").classes("gk-field-label mt-5")
+            master_pw = ui.input(password=True, password_toggle_button=True).props("outlined") \
+                .classes("gk-login-input w-full")
+            if on_enter is not None:
+                master_pw.on("keydown.enter", on_enter)
+            with master_pw.add_slot("prepend"):
+                ui.icon("lock_outline").classes("text-slate-600")
+            ui.label(f"Your own vault password. Not your {AD_DISPLAY_NAME} password.") \
+                .classes("text-xs text-slate-500 mt-2")
+    return box, username, org_pw, master_pw
+
+
 @ui.page("/login")
 def login_page(request: Request):
     ip_address = request.client.host
@@ -2224,7 +2398,138 @@ def login_page(request: Request):
     _apply_user_theme()
     ui.query(".nicegui-content").classes("p-0")
 
+    # With AD on: "Domain account" (domain password + master password) or "Local account" (today's form)
+    # The tab starts on this browser's last choice (default: the AD tab)
+    mode = {"value": _sign_in_choice() if AD_ENABLED else "local"}
+
+    def finish_sign_in(session, flash: str = "Welcome back!"):
+        # A brand-new token every login, so an old token can never be reused
+        app.storage.user["token"] = sessions.create(session)
+        app.storage.user["flash"] = flash
+        ui.navigate.to("/")
+
+    def open_setup_vault_dialog(proof):
+        # First AD sign-in: choose a master password. proof comes from step 1 and holds no password
+        # (only a one-way hash, to refuse the same password); the server checks with AD again before
+        # creating anything.
+        with _dialog() as dialog, ui.card().classes("gk-dialog gap-0"):
+            _dialog_header("lock_person", "Set up your vault",
+                           f"Your {AD_DISPLAY_NAME} password gets you in. Your master password unlocks your "
+                           f"vault, and only you know it. Choose one that's different from your "
+                           f"{AD_DISPLAY_NAME} password.")
+            _field_label("Master password")
+            master_pw = ui.input(password=True, password_toggle_button=True) \
+                .props("outlined autofocus").classes("gk-input w-full")
+            _field_label("Confirm master password")
+            confirm_pw = ui.input(password=True, password_toggle_button=True) \
+                .props("outlined").classes("gk-input w-full")
+            ui.label("You'll get a recovery code next. It's the only way to reset your master password if you forget it.") \
+                .classes("text-xs text-slate-500 mt-2")
+
+            async def submit():
+                if (master_pw.value or "") != (confirm_pw.value or ""):
+                    ui.notify("Passwords do not match.", type="negative")
+                    return
+                try:
+                    session, code, account_email = await run.io_bound(
+                        do_ad_create_account, proof, master_pw.value or "", ip_address)
+                except auth.PasswordComplexityError as e:
+                    # Say the organization's name instead of "domain"
+                    ui.notify(str(e).replace("domain password", f"{AD_DISPLAY_NAME} password"), type="negative")
+                    return
+                except auth.UserExistsError as e:
+                    ui.notify(str(e), type="negative")
+                    dialog.close()
+                    return
+                except auth.ADProofExpired:
+                    ui.notify(f"That took too long. Sign in with your {AD_DISPLAY_NAME} account again.",
+                              type="negative")
+                    dialog.close()
+                    return
+                except auth.AccountLockedError:
+                    ui.notify("Too many attempts. Try again later.", type="negative")
+                    dialog.close()
+                    return
+                except ad.ADError:
+                    ui.notify(f"Can't reach {AD_DISPLAY_NAME} right now. Try again soon.", type="negative")
+                    return
+                dialog.close()
+                # The recovery code must be saved before the Dashboard opens
+                _open_recovery_code_dialog(code, account_email,
+                                           lambda: finish_sign_in(session, "Your vault is ready."))
+
+            confirm_pw.on("keydown.enter", submit)
+            _dialog_footer(dialog, "Create vault", submit)
+        dialog.open()
+
+    # Step 1's result while the "Unlock your vault" page is open. Lives only in this page's server memory:
+    # never in app.storage, never in a URL, and it holds no password.
+    pending = {"proof": None}
+
+    def show_unlock_step(proof):
+        pending["proof"] = proof
+        for element in step_one:
+            element.set_visibility(False)
+        signed_in_as.set_text(f"Signed in to {AD_DISPLAY_NAME} as {proof.username}.")
+        unlock_box.set_visibility(True)
+        ad_master_pw.run_method("focus")
+
+    def back_to_step_one():
+        pending["proof"] = None
+        ad_master_pw.set_value("")
+        unlock_box.set_visibility(False)
+        for element in step_one:
+            element.set_visibility(True)
+
+    async def try_domain_login():
+        # Step 1: username + organization password. The password field is cleared right away.
+        login_value = (ad_username.value or "").strip()
+        domain_password = ad_domain_pw.value or ""
+        ad_domain_pw.set_value("")
+        try:
+            proof = await run.io_bound(do_ad_verify, login_value, domain_password, ip_address)
+        except auth.ADSetupRequired as e:
+            # AD said yes and there's no vault yet: set one up
+            open_setup_vault_dialog(e.proof)
+        except auth.InvalidCredentialsError:
+            ui.notify("Incorrect username or password", type="negative")
+        except auth.AccountDisabledError:
+            ui.notify(auth.DISABLED_MESSAGE, type="negative")
+        except auth.AccountLockedError:
+            ui.notify("Too many attempts. Try again later.", type="negative")
+        except ad.ADError:
+            ui.notify(f"Can't reach {AD_DISPLAY_NAME} right now. Try again soon.", type="negative")
+        else:
+            show_unlock_step(proof)
+
+    async def try_unlock():
+        # Step 2: the master password unlocks the vault
+        proof = pending["proof"]
+        if proof is None:
+            back_to_step_one()
+            return
+        master_password = ad_master_pw.value or ""
+        ad_master_pw.set_value("")
+        try:
+            session = await run.io_bound(do_ad_unlock, proof, master_password, ip_address)
+        except auth.ADProofExpired:
+            ui.notify(f"That took too long. Sign in with your {AD_DISPLAY_NAME} account again.", type="negative")
+            back_to_step_one()
+        except auth.InvalidCredentialsError:
+            ui.notify("Incorrect master password", type="negative")
+        except auth.AccountDisabledError:
+            ui.notify(auth.DISABLED_MESSAGE, type="negative")
+            back_to_step_one()
+        except auth.AccountLockedError:
+            ui.notify("Too many attempts. Try again later.", type="negative")
+            back_to_step_one()
+        else:
+            finish_sign_in(session)
+
     async def try_login():
+        if mode["value"] == "domain":
+            await try_domain_login()
+            return
         try:
             session = await run.io_bound(do_login, email.value, password.value, ip_address)
         except auth.InvalidCredentialsError:
@@ -2249,6 +2554,38 @@ def login_page(request: Request):
             _brand("text-4xl md:text-5xl")
             ui.label("Sign in to access your vault.").classes("text-lg text-slate-500 mt-3")
 
+            if AD_ENABLED:
+                def set_mode(value):
+                    domain_box.set_visibility(value == "domain")
+                    for element in (email, password):
+                        element.set_visibility(value == "local")
+                    # Step 1 of a domain sign-in continues to the master password page
+                    sign_in_button.set_text("Continue" if value == "domain" else "Sign in")
+
+                switch_box = _ad_choice_switch(mode, set_mode)
+                domain_box, ad_username, ad_domain_pw, _ = _ad_sign_in_fields(False)
+                ad_domain_pw.on("keydown.enter", try_login)
+
+                # Step 2: "Unlock your vault" (shown after AD accepts step 1)
+                with ui.column().classes("w-full gap-0") as unlock_box:
+                    ui.label("Unlock your vault").classes("text-2xl font-bold text-slate-900 mt-8")
+                    signed_in_as = ui.label("").classes("text-sm text-slate-500 mt-2")
+                    ui.label("Master password").classes("gk-field-label mt-5")
+                    ad_master_pw = ui.input(password=True, password_toggle_button=True).props("outlined") \
+                        .classes("gk-login-input w-full").on("keydown.enter", try_unlock)
+                    with ad_master_pw.add_slot("prepend"):
+                        ui.icon("lock_outline").classes("text-slate-600")
+                    ui.label(f"Your own vault password. Not your {AD_DISPLAY_NAME} password.") \
+                        .classes("text-xs text-slate-500 mt-2")
+                    ui.button("Unlock", icon="lock_open", on_click=try_unlock) \
+                        .props("unelevated no-caps size=lg") \
+                        .classes("w-full mt-6 rounded-xl font-semibold gradient-bg").style("height: 58px")
+                    with ui.row().classes("w-full justify-center mt-8"):
+                        ui.label("Use a different account") \
+                            .classes("text-slate-600 cursor-pointer hover:text-slate-900") \
+                            .on("click", back_to_step_one)
+                unlock_box.set_visibility(False)
+
             email = ui.input(placeholder="Email address").props("outlined") \
                 .classes("gk-login-input w-full mt-8")
             with email.add_slot("prepend"):
@@ -2259,18 +2596,24 @@ def login_page(request: Request):
             with password.add_slot("prepend"):
                 ui.icon("lock_outline").classes("text-slate-600")
 
-            ui.button("Sign in", icon="key", on_click=try_login) \
+            sign_in_button = ui.button("Sign in", icon="key", on_click=try_login) \
                 .props("unelevated no-caps size=lg") \
                 .classes("w-full mt-6 rounded-xl font-semibold gradient-bg").style("height: 58px")
 
             # "Forgot your password?  ·  Create account"
-            with ui.row().classes("w-full justify-center items-center gap-3 mt-8 no-wrap"):
+            with ui.row().classes("w-full justify-center items-center gap-3 mt-8 no-wrap") as links_row:
                 ui.label("Forgot your password?") \
                     .classes("text-slate-600 cursor-pointer hover:text-slate-900") \
                     .on("click", lambda: ui.navigate.to("/recover"))
                 ui.label("·").classes("text-slate-400")
                 ui.link("Create account", "/register") \
                     .classes("text-green-600 font-semibold no-underline")
+
+            # Domain account is the default when AD is on (or this browser's last choice)
+            if AD_ENABLED:
+                set_mode(mode["value"])
+                # Everything step 2 hides
+                step_one = (switch_box, domain_box, sign_in_button, links_row)
 
         _credit_links("gk-credit-bottom")
 
@@ -2286,15 +2629,26 @@ def recover_page(request: Request):
     _apply_user_theme()
     ui.query(".nicegui-content").classes("p-0")
 
+    # With AD on: "Domain account" (username + domain password) or "Local account" (email)
+    # The tab starts on this browser's last choice (default: the AD tab)
+    mode = {"value": _sign_in_choice() if AD_ENABLED else "local"}
+
     async def try_recover():
         if (new_pw.value or "") != (confirm_pw.value or ""):
             ui.notify("New passwords do not match.", type="negative")
             return
+        is_domain = mode["value"] == "domain"
+        login_value = (ad_username.value or "") if is_domain else (email.value or "")
+        domain_password = (ad_domain_pw.value or "") if is_domain else None
         try:
-            new_code = await run.io_bound(do_recover_account, email.value or "", code.value or "",
-                                          new_pw.value or "", ip_address)
+            new_code = await run.io_bound(do_recover_account, login_value, code.value or "",
+                                          new_pw.value or "", ip_address, domain_password)
         except auth.InvalidCredentialsError:
-            ui.notify("Incorrect email or recovery code.", type="negative")
+            ui.notify("Incorrect username, password, or recovery code." if is_domain
+                      else "Incorrect email or recovery code.", type="negative")
+            return
+        except ad.ADError:
+            ui.notify(f"Can't reach {AD_DISPLAY_NAME} right now. Try again soon.", type="negative")
             return
         except auth.AccountDisabledError:
             ui.notify(auth.DISABLED_MESSAGE, type="negative")
@@ -2311,7 +2665,7 @@ def recover_page(request: Request):
             ui.navigate.to("/login")
 
         # The used code is gone; show the new one once
-        _open_recovery_code_dialog(new_code, (email.value or "").strip().lower(), done)
+        _open_recovery_code_dialog(new_code, login_value.strip().lower(), done)
 
     with ui.element("div").classes("gk-login-stage"):
         with ui.column().classes("gk-login-form gap-0"):
@@ -2319,9 +2673,22 @@ def recover_page(request: Request):
             ui.label("master password").classes("text-4xl md:text-5xl font-extrabold tracking-tight gradient-text")
             ui.label("Use the recovery code you saved when you signed up.").classes("text-lg text-slate-500 mt-3")
 
+            if AD_ENABLED:
+                def set_mode(value):
+                    domain_box.set_visibility(value == "domain")
+                    email.set_visibility(value == "local")
+
+                _ad_choice_switch(mode, set_mode)
+                domain_box, ad_username, ad_domain_pw, _ = _ad_sign_in_fields(False)
+            else:
+                ad_username = ad_domain_pw = None
+
             email = ui.input(placeholder="Email address").props("outlined").classes("gk-login-input w-full mt-8")
             with email.add_slot("prepend"):
                 ui.icon("mail_outline").classes("text-slate-600")
+            # Domain account is the default when AD is on (or this browser's last choice)
+            if AD_ENABLED:
+                set_mode(mode["value"])
 
             code = ui.input(placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX").props("outlined") \
                 .classes("gk-login-input gk-mono w-full mt-5")
@@ -2457,6 +2824,13 @@ def register(request: Request):
                 ui.label("Already have an account?").classes("text-slate-600")
                 ui.label("·").classes("text-slate-400")
                 ui.link("Sign in", "/login").classes("text-green-600 font-semibold no-underline")
+
+            # Register is for local accounts only; domain users sign in with their domain account
+            if AD_ENABLED:
+                with ui.row().classes("w-full justify-center items-center gap-1 mt-3"):
+                    ui.label("Church member?").classes("text-slate-600")
+                    ui.link("Sign in with your domain account instead.", "/login") \
+                        .classes("text-green-600 font-semibold no-underline")
 
         _credit_links("gk-credit-bottom")
 
@@ -3009,6 +3383,8 @@ ACTIVITY_LABELS = {
     "registration_opened": "Opened sign-ups",
     "registration_closed": "Closed sign-ups",
     "admin_bootstrap": "Made admin at startup",
+    "ad_unreachable": "Couldn't reach the domain",
+    "ad_link_refused": "Domain sign-in refused (email or username in use)",
 }
 
 
@@ -3028,6 +3404,16 @@ def admin_page():
     vault_dialog = _create_vault_dialog(session)
     main_area = _app_shell(vaults, vault_dialog.open, active="admin", show_search=False)
 
+    # What each card is showing. Changing one only reloads that card's list.
+    state = {"search": "", "user_page": 1, "user_per_page": admin.USER_PAGE_SIZES[0],
+             "category": "important", "activity_page": 1, "activity_per_page": admin.ACTIVITY_PAGE_SIZES[0]}
+
+    def refresh_all():
+        # After an action: accounts, the setting, and the log may all have changed
+        users_list.refresh()
+        settings_card.refresh()
+        activity_list.refresh()
+
     async def run_action(action: str, *args, success: str):
         try:
             await run.io_bound(do_admin_action, session, action, *args)
@@ -3038,10 +3424,10 @@ def admin_page():
             return
         except ValueError as e:
             ui.notify(str(e), type="negative")
-            admin_view.refresh()
+            refresh_all()
             return
         ui.notify(success, type="positive")
-        admin_view.refresh()
+        refresh_all()
 
     def confirm_disable(u):
         async def do_disable():
@@ -3093,6 +3479,8 @@ def admin_page():
                         ui.label("Admin").classes("gk-pill gk-pill-green shrink-0")
                     else:
                         ui.label("User").classes("gk-pill shrink-0")
+                    # Account type: a GrishaKey password (Local) or Active Directory (AD)
+                    ui.label("AD" if u["auth_source"] == "ad" else "Local").classes("gk-pill shrink-0")
                 ui.label(u["email"]).classes("text-sm text-slate-500 truncate w-full")
                 ui.label(f"Joined {created} · Last sign-in {last_login} · {vaults_text}") \
                     .classes("text-xs text-slate-400 w-full break-words")
@@ -3144,51 +3532,133 @@ def admin_page():
                 if a["ip"]:
                     ui.label(a["ip"]).classes("text-xs text-slate-400 gk-mono")
 
+    def pager(total: int, page_key: str, size_key: str, sizes: tuple[int, ...], on_change):
+        # Footer under a list: "Show [10 | 25 | 50] per page", "Showing 11–20 of 37", Previous / Next
+        page, per_page = state[page_key], state[size_key]
+        last_page = max(1, -(-total // per_page))
+        first_shown = 0 if total == 0 else (page - 1) * per_page + 1
+        last_shown = min(page * per_page, total)
+
+        def set_size(e):
+            state[size_key] = e.value
+            state[page_key] = 1
+            on_change()
+
+        def go(delta: int):
+            state[page_key] = min(max(1, page + delta), last_page)
+            on_change()
+
+        with ui.row().classes("w-full items-center justify-between gap-3 mt-4"):
+            with ui.row().classes("items-center gap-2 no-wrap"):
+                ui.label("Show").classes("text-sm text-slate-500")
+                ui.select(list(sizes), value=per_page, on_change=set_size) \
+                    .props("outlined dense options-dense").classes("gk-input").style("width: 84px")
+                ui.label("per page").classes("text-sm text-slate-500")
+            with ui.row().classes("items-center gap-2 no-wrap"):
+                ui.label(f"Showing {first_shown}–{last_shown} of {total}").classes("text-sm text-slate-500")
+                previous = ui.button("Previous", on_click=lambda: go(-1)) \
+                    .props("outline no-caps dense color=grey-8").classes("rounded-lg px-3")
+                following = ui.button("Next", on_click=lambda: go(1)) \
+                    .props("outline no-caps dense color=grey-8").classes("rounded-lg px-3")
+                if page <= 1:
+                    previous.disable()
+                if page >= last_page:
+                    following.disable()
+
     @ui.refreshable
-    def admin_view():
-        # Reload each time, since every action changes what's here
+    def users_list():
+        # One page of accounts (paged in SQL). Only this card reloads when the search or page changes.
         try:
-            users, registration_open, activity = load_admin_data(session)
+            users, total = load_admin_users(session, state["search"], state["user_page"], state["user_per_page"])
+        except PermissionError:
+            ui.navigate.to("/")
+            return
+        # The page ran past the end (e.g. after a delete): go to the last page that has rows
+        if not users and total and state["user_page"] > 1:
+            state["user_page"] = -(-total // state["user_per_page"])
+            users, total = load_admin_users(session, state["search"], state["user_page"], state["user_per_page"])
+
+        with ui.element("div").classes("gk-scroll-area w-full mt-4"):
+            if not users:
+                ui.label("No users match.").classes("text-slate-500 py-4")
+            else:
+                with ui.column().classes("w-full gap-0"):
+                    for u in users:
+                        user_row(u)
+        pager(total, "user_page", "user_per_page", admin.USER_PAGE_SIZES, users_list.refresh)
+
+    @ui.refreshable
+    def settings_card():
+        try:
+            registration_open = load_admin_registration(session)
         except PermissionError:
             ui.navigate.to("/")
             return
 
-        ui.label("Admin").classes("text-3xl font-extrabold tracking-tight text-slate-900")
-        ui.label("Admins manage accounts. They can't see anyone's vaults or passwords.") \
-            .classes("text-slate-500 mt-1")
+        async def toggle_registration(e):
+            await run_action("set_registration_open", bool(e.value),
+                             success="Sign-ups are open" if e.value else "Sign-ups are closed")
 
-        # ===== Users =====
-        with ui.element("div").classes("gk-panel w-full p-6 mt-8"):
-            count = len(users)
-            _dialog_header("o_group", "Users", f"{count} account" if count == 1 else f"{count} accounts")
-            with ui.column().classes("w-full gap-0 mt-5"):
-                for u in users:
-                    user_row(u)
+        ui.switch("Allow new sign-ups", value=registration_open, on_change=toggle_registration) \
+            .props("color=green-7").classes("mt-4")
 
-        # ===== Settings =====
-        with ui.element("div").classes("gk-panel w-full p-6 mt-6"):
-            _dialog_header("o_how_to_reg", "Sign-ups", "Choose whether new people can create accounts.")
+    @ui.refreshable
+    def activity_list():
+        # One page of activity for the chosen filter (paged in SQL)
+        try:
+            activity, total = load_admin_activity(session, state["category"], state["activity_page"],
+                                                  state["activity_per_page"])
+        except PermissionError:
+            ui.navigate.to("/")
+            return
 
-            async def toggle_registration(e):
-                await run_action("set_registration_open", bool(e.value),
-                                 success="Sign-ups are open" if e.value else "Sign-ups are closed")
-
-            ui.switch("Allow new sign-ups", value=registration_open, on_change=toggle_registration) \
-                .props("color=green-7").classes("mt-4")
-
-        # ===== Activity =====
-        with ui.element("div").classes("gk-panel w-full p-6 mt-6 mb-10"):
-            _dialog_header("o_history", "Activity", "The latest 200 account events, newest first.")
+        with ui.element("div").classes("gk-scroll-area w-full mt-4"):
             if not activity:
-                ui.label("Nothing yet.").classes("text-slate-500 mt-5")
+                ui.label("Nothing yet.").classes("text-slate-500 py-4")
             else:
-                with ui.column().classes("w-full gap-0 mt-5"):
+                with ui.column().classes("w-full gap-0"):
                     for a in activity:
                         activity_row(a)
+        pager(total, "activity_page", "activity_per_page", admin.ACTIVITY_PAGE_SIZES, activity_list.refresh)
+
+    def on_search(e):
+        # The input waits 300 ms after the last keystroke (debounce), then the list starts at page 1
+        state["search"] = (e.value or "").strip()
+        state["user_page"] = 1
+        users_list.refresh()
+
+    def on_category(e):
+        state["category"] = e.value
+        state["activity_page"] = 1
+        activity_list.refresh()
 
     with main_area:
         with ui.column().classes("w-full max-w-3xl gap-0"):
-            admin_view()
+            ui.label("Admin").classes("text-3xl font-extrabold tracking-tight text-slate-900")
+            ui.label("Admins manage accounts. They can't see anyone's vaults or passwords.") \
+                .classes("text-slate-500 mt-1")
+
+            # ===== Users =====
+            with ui.element("div").classes("gk-panel w-full p-6 mt-8"):
+                _dialog_header("o_group", "Users", "Every account on this server.")
+                search = ui.input(placeholder="Search by username or email", on_change=on_search) \
+                    .props("outlined dense clearable debounce=300 maxlength=100").classes("gk-input w-full mt-5")
+                with search.add_slot("prepend"):
+                    ui.icon("search").classes("text-slate-500")
+                users_list()
+
+            # ===== Settings =====
+            with ui.element("div").classes("gk-panel w-full p-6 mt-6"):
+                _dialog_header("o_how_to_reg", "Sign-ups", "Choose whether new people can create accounts.")
+                settings_card()
+
+            # ===== Activity =====
+            with ui.element("div").classes("gk-panel w-full p-6 mt-6 mb-10"):
+                _dialog_header("o_history", "Activity", "Account events, newest first.")
+                with ui.element("div").classes("mt-5"):
+                    _segmented({"important": "Important", "signins": "Sign-ins", "all": "All"},
+                               state["category"], on_category)
+                activity_list()
 
         _mobile_credit()
 
@@ -3206,6 +3676,8 @@ def settings_page():
 
     vaults = load_vaults(session)
     profile = load_profile(session) or {"username": "", "email": ""}
+    # AD accounts: username and email come from the domain, so they're not editable here
+    is_ad = load_is_ad_account(session)
     vault_dialog = _create_vault_dialog(session)
     main_area = _app_shell(vaults, vault_dialog.open, active="settings", show_search=False)
 
@@ -3254,16 +3726,21 @@ def settings_page():
                 _dialog_header("person_outline", "Profile", "Your username and email.")
 
                 _field_label("Username")
-                username = ui.input(value=profile["username"]).props("outlined").classes("gk-input w-full")
+                username = ui.input(value=profile["username"]).props("outlined" + (" readonly" if is_ad else "")) \
+                    .classes("gk-input w-full")
                 with username.add_slot("prepend"):
                     ui.icon("person_outline").classes("text-slate-500")
 
                 _field_label("Email")
-                email = ui.input(value=profile["email"]).props("outlined").classes("gk-input w-full")
+                email = ui.input(value=profile["email"]).props("outlined" + (" readonly" if is_ad else "")) \
+                    .classes("gk-input w-full")
                 with email.add_slot("prepend"):
                     ui.icon("mail_outline").classes("text-slate-500")
-                ui.label("If you change your email, use the new one next time you sign in.") \
-                    .classes("text-xs text-slate-500 mt-2")
+                if is_ad:
+                    ui.label("Synced from your domain").classes("text-xs text-slate-500 mt-2")
+                else:
+                    ui.label("If you change your email, use the new one next time you sign in.") \
+                        .classes("text-xs text-slate-500 mt-2")
 
                 def save_profile():
                     # Only ask for the password if something actually changed
@@ -3274,9 +3751,10 @@ def settings_page():
                         return
                     confirm_profile_change(new_username, new_email)
 
-                with ui.row().classes("w-full justify-end mt-6"):
-                    ui.button("Save changes", on_click=save_profile) \
-                        .props("unelevated no-caps").classes("rounded-lg px-5 font-semibold gradient-bg")
+                if not is_ad:
+                    with ui.row().classes("w-full justify-end mt-6"):
+                        ui.button("Save changes", on_click=save_profile) \
+                            .props("unelevated no-caps").classes("rounded-lg px-5 font-semibold gradient-bg")
 
             # ===== Master password =====
             with ui.element("div").classes("gk-panel w-full p-6 mt-6"):

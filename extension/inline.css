@@ -115,6 +115,18 @@ body { display: flex; flex-direction: column; padding-bottom: 0; }
 .signin-btn:active:not(:disabled) { transform: scale(0.98); }
 .signin-btn:disabled { opacity: 0.6; cursor: default; }
 .signin .error { display: flex; align-items: center; gap: 6px; justify-content: center; margin-top: 10px; }
+/* Domain account / Local account switch (only when the server has AD sign-in on) */
+.si-mode { display: flex; gap: 4px; padding: 3px; margin-bottom: 4px; border-radius: 10px;
+  background: var(--input, var(--bg)); border: 1px solid var(--line-strong, var(--line)); }
+.si-mode-btn { flex: 1; padding: 6px 8px; border: 0; border-radius: 8px; cursor: pointer;
+  background: none; color: var(--muted); font: 500 12px/1.2 Inter, system-ui, sans-serif; }
+.si-mode-btn:hover { color: var(--ink); }
+.si-mode-btn[aria-pressed="true"] { background: var(--grad); color: #fff; box-shadow: var(--glow); }
+/* Small helper text under the choice and the password fields */
+.si-hint { margin: 5px 0 0; font-size: 11px; color: var(--muted); }
+/* "Use a different account" under the Unlock button (domain sign-in, step 2) */
+.si-link { margin: 10px auto 0; background: none; border: 0; color: var(--muted); font-size: 12px; cursor: pointer; }
+.si-link:hover { color: var(--ink); text-decoration: underline; }
 
 /* inline.css had no .hidden rule; the sign-in form and list area need one.
    The list area keeps the old layout: the list scrolls and "+ New login" stays at the bottom. */

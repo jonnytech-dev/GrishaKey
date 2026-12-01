@@ -577,3 +577,34 @@ class Test_Verify_Master_Password:
         assert auth.verify_master_password(db_connection, user_id, PASSWORD) is True
         assert auth.verify_master_password(db_connection, user_id, "wr0ng!password") is False
         db_connection.close()
+
+
+# ========== Active Directory accounts in the local flows ==========
+
+class Test_AD_Accounts_In_Local_Flows:
+    # An AD account (linked by ad_guid) never signs in or recovers through the local, email-only path
+    def test_local_login_refuses_ad_account(self, tmp_path):
+        db_connection = setup_db(tmp_path)
+        user_id = auth.register(db_connection, "maria", "maria@ex.com", "correct111-horse-battery")
+        with db_connection:
+            storage.link_ad_account(db_connection, user_id, "ab" * 16)
+        with pytest.raises(auth.InvalidCredentialsError):
+            auth.login(db_connection, "maria@ex.com", "correct111-horse-battery")
+        db_connection.close()
+
+    def test_local_recovery_refuses_ad_account(self, tmp_path):
+        db_connection = setup_db(tmp_path)
+        user_id = auth.register(db_connection, "maria", "maria@ex.com", "correct111-horse-battery")
+        code = auth.create_recovery_code(db_connection, user_id, "correct111-horse-battery")
+        with db_connection:
+            storage.link_ad_account(db_connection, user_id, "ab" * 16)
+        with pytest.raises(auth.InvalidCredentialsError):
+            auth.recover_account(db_connection, "maria@ex.com", code, "another111-horse-battery")
+        db_connection.close()
+
+    def test_ad_login_without_ad_config_is_not_used_by_local_accounts(self, tmp_path):
+        db_connection = setup_db(tmp_path)
+        auth.register(db_connection, "jon", "jon@gmail.com", "correct111-horse-battery")
+        assert not auth.is_ad_account(db_connection, auth.login(db_connection, "jon@gmail.com",
+                                                                  "correct111-horse-battery").user_id)
+        db_connection.close()

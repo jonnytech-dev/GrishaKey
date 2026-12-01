@@ -1,9 +1,10 @@
 import sqlite3
-from core import crypto, storage
+import time
+from core import ad, crypto, storage
 import uuid
 import string
 from dataclasses import dataclass, field
-from core.models import Session
+from core.models import ADProof, Session
 import os
 from datetime import datetime, timezone
 from core.config import env_int
@@ -50,6 +51,27 @@ class RegistrationClosedError(Exception):
 DISABLED_MESSAGE = "This account is disabled. Contact your administrator."
 REGISTRATION_CLOSED_MESSAGE = "Sign-ups are closed. Ask an administrator for an account."
 
+# ---------- Active Directory errors ----------
+# AD accepted the domain password, but there's no GrishaKey account for this domain user yet.
+# The caller asks for a master password and calls ad_create_account with .proof (never the password).
+class ADSetupRequired(Exception):
+    def __init__(self, proof: ADProof | None = None):
+        super().__init__("Set up your vault")
+        self.proof = proof
+
+# The domain step (step 1) is too old, or AD no longer allows this person in: sign in to AD again
+class ADProofExpired(Exception):
+    pass
+
+# How long the website's step 1 stays valid while the "Unlock your vault" page is open
+AD_WEB_PROOF_SECONDS = 5 * 60
+
+AD_EMAIL_TAKEN_MESSAGE = "An account with this email already exists. Ask an administrator."
+AD_USERNAME_TAKEN_MESSAGE = "An account with this username already exists. Ask an administrator."
+AD_ALREADY_SET_UP_MESSAGE = "Your vault is already set up. Sign in instead."
+AD_SAME_PASSWORD_MESSAGE = "Your master password must be different from your domain password."
+AD_PROFILE_MANAGED_MESSAGE = "Your username and email come from your domain."
+
 
 def _now() -> str:
     # UTC time in the same format SQLite uses, e.g. "2026-11-16 14:03:22"
@@ -69,12 +91,6 @@ def is_registration_open(db_connection: sqlite3.Connection) -> bool:
         return True
     return storage.get_setting(db_connection, "registration_open", "true") != "false"
 
-
-def record_logout(db_connection: sqlite3.Connection, user_id: str, ip_address: str | None = None,
-                  via: str = "web") -> None:
-    # Audit entry for signing out (the session itself is ended by the caller)
-    storage.add_audit(db_connection, "logout", actor_user_id=user_id, target_user_id=user_id,
-                      ip=ip_address, detail=f"via {via}")
 
 # ---------- Register & Login ----------
 
@@ -102,6 +118,19 @@ def register(db_connection: sqlite3.Connection, username: str, email: str, passw
     # Record the attempt BEFORE the transaction, so it counts even if registering fails
     # (record_register_attempt commits on its own, so it can't go inside the with block)
     storage.record_register_attempt(db_connection, ip_address)
+
+    user_id, role = _create_account(db_connection, username, email, password)
+
+    storage.add_audit(db_connection, "register", actor_user_id=user_id, target_user_id=user_id,
+                      ip=ip_address, detail="first account, made admin" if role == "admin" else None)
+    return user_id
+
+
+def _create_account(db_connection: sqlite3.Connection, username: str, email: str, password: str,
+                    ad_guid: str | None = None) -> tuple[str, str]:
+    # The key setup every account gets (local and AD): password hash, DEK, key pair, Personal vault.
+    # ad_guid set → the account is an AD account linked to that AD user.
+    # Returns (user_id, role). Taken username or email → UserExistsError.
 
     # Login: password hash
     user_id = str(uuid.uuid4())
@@ -155,12 +184,14 @@ def register(db_connection: sqlite3.Connection, username: str, email: str, passw
                 user_id=user_id,
                 wrapped_vault_key=wrapped_vault_key,
             )
+            if ad_guid is not None:
+                storage.link_ad_account(db_connection, user_id, ad_guid)
     except sqlite3.IntegrityError as e:
         raise UserExistsError("Username or Email already exists") from e
 
-    storage.add_audit(db_connection, "register", actor_user_id=user_id, target_user_id=user_id,
-                      ip=ip_address, detail="first account, made admin" if role == "admin" else None)
-    return user_id
+    return user_id, role
+
+# A real Argon2 hash of a throwaway value, used to keep timing the same for unknown emails
 
 # A real Argon2 hash of a throwaway value, used to keep timing the same for unknown emails
 _DUMMY_HASH = crypto.hash_password("dummy-password-for-timing")
@@ -176,6 +207,12 @@ def login(db_connection: sqlite3.Connection, email: str, password: str, ip_addre
 
     # Find user by email
     user = storage.get_user_by_email(db_connection, email)
+
+    # AD accounts always sign in through AD (ad_login), never here: treated like an unknown email
+    if user is not None:
+        account = storage.get_user_account(db_connection, user["user_id"])
+        if account is not None and account["auth_source"] == "ad":
+            user = None
 
     # If user does not exist, hash the dummy password to prevent attackers from using time measuring
     if user is None:
@@ -201,6 +238,21 @@ def login(db_connection: sqlite3.Connection, email: str, password: str, ip_addre
                           ip=ip_address, detail=f"via {via}")
         raise AccountDisabledError(DISABLED_MESSAGE)
 
+    session = _open_session(user, password)
+
+    # Record login attempt as successful
+    storage.record_login_attempt(db_connection, ip_address, email, 1)
+    storage.set_last_login(db_connection, user["user_id"], _now())
+    storage.add_audit(db_connection, "login_success", actor_user_id=user["user_id"],
+                      target_user_id=user["user_id"], ip=ip_address, detail=f"via {via}")
+
+    # Return the session data to the caller (server code)
+    # DEK stays in server memory, never stored in the DB or remembered after logout
+    return session
+
+
+def _open_session(user: sqlite3.Row, password: str) -> Session:
+    # Unlocks the vault keys with the master password. Used by the local sign-in and ad_login.
     # Derive the KEK by the provided password and the stored salt
     kek = crypto.derive_kek(password, user['kek_salt'])
 
@@ -212,15 +264,207 @@ def login(db_connection: sqlite3.Connection, email: str, password: str, ip_addre
     dek = crypto.decrypt(kek, user["encrypted_dek_nonce"], user["encrypted_dek"], dek_aad)
     private_key = crypto.decrypt(dek, user["private_key_nonce"], user["encrypted_private_key"], private_key_aad)
 
-    # Record login attempt as successful
-    storage.record_login_attempt(db_connection, ip_address, email, 1)
+    return Session(user["user_id"], user["role"], private_key, user["private_key_nonce"], user["public_key"])
+
+
+# ---------- Active Directory sign-in ----------
+# The domain password only answers "is this person allowed in?". The master password unlocks the
+# vault exactly like a local account. The domain password never derives, wraps, or unlocks any key,
+# and is never logged or stored.
+
+def _ad_detail(via: str) -> str:
+    # Audit label: "via AD" on the website, "via AD (extension)" from the extension
+    return "via AD" if via == "web" else f"via AD ({via})"
+
+
+def _ad_locked(db_connection: sqlite3.Connection, login_value: str, ip_address: str | None) -> bool:
+    # Same lockout as the local sign-in: by IP and by the login value typed
+    return (storage.count_recent_logins_by_ip_address(db_connection, ip_address, 15) >= MAX_FAILED_LOGIN_ATTEMPTS
+            or storage.count_recent_logins_by_email(db_connection, login_value, 15) >= MAX_FAILED_LOGIN_ATTEMPTS)
+
+
+def _ad_check(db_connection: sqlite3.Connection, login_value: str, domain_password: str,
+              ip_address: str | None, ad_config: ad.ADConfig, detail: str) -> ad.ADUser:
+    # Asks AD. ADError (domain unreachable) is raised as-is and doesn't count as a failed attempt.
+    # AD says no (wrong password, disabled in AD, not in the group, unknown) → failed attempt, vague error.
+    try:
+        ad_user = ad.authenticate(ad_config, login_value, domain_password)
+    except ad.ADError:
+        storage.add_audit(db_connection, "ad_unreachable", ip=ip_address, detail=detail)
+        raise
+    if ad_user is None:
+        storage.record_login_attempt(db_connection, ip_address, login_value, 0)
+        storage.add_audit(db_connection, "login_failed", ip=ip_address, detail=detail)
+        raise InvalidCredentialsError("Incorrect username or password")
+    return ad_user
+
+
+def _sync_ad_profile(db_connection: sqlite3.Connection, user_id: str, ad_user: ad.ADUser) -> None:
+    # Username and email come from AD. Skipped if they'd clash with another account.
+    try:
+        with db_connection:
+            storage.update_ad_profile(db_connection, user_id, ad_user.username, ad_user.email)
+    except sqlite3.IntegrityError:
+        pass
+
+
+def _refuse_disabled(db_connection: sqlite3.Connection, user: sqlite3.Row, login_value: str,
+                     ip_address: str | None, detail: str) -> None:
+    # Disabled in GrishaKey (AD already confirmed who they are). Counted as a failed attempt.
+    if user["disabled_at"] is not None:
+        storage.record_login_attempt(db_connection, ip_address, login_value, 0)
+        storage.add_audit(db_connection, "login_disabled", target_user_id=user["user_id"],
+                          ip=ip_address, detail=detail)
+        raise AccountDisabledError(DISABLED_MESSAGE)
+
+
+def ad_verify(db_connection: sqlite3.Connection, login: str, domain_password: str, ip_address: str | None,
+              ad_config: ad.ADConfig, via: str = "web") -> ADProof:
+    # Step 1 of a domain sign-in: AD checks the domain password. Returns an ADProof (never the password).
+    # No account yet → ADSetupRequired (the caller asks for a master password).
+    login_value = (login or "").strip()
+    detail = _ad_detail(via)
+
+    # 1. Lockout first, exactly like the local sign-in
+    if _ad_locked(db_connection, login_value, ip_address):
+        storage.add_audit(db_connection, "login_locked", ip=ip_address, detail=detail)
+        raise AccountLockedError("Too many login attempts")
+
+    # 2. Is this domain user allowed in?
+    ad_user = _ad_check(db_connection, login_value, domain_password, ip_address, ad_config, detail)
+
+    # 3. Linked by objectGUID, so renames in AD don't matter
+    user = storage.get_user_by_ad_guid(db_connection, ad_user.guid)
+    if user is None:
+        # No vault yet: a setup proof. It keeps a one-way hash of the domain password (to refuse the same
+        # password as the master password), never the password itself.
+        raise ADSetupRequired(ADProof(user_id="", ad_guid=ad_user.guid, login_value=login_value,
+                                      username=ad_user.username, created_at=time.time(),
+                                      domain_password_hash=crypto.hash_password(domain_password)))
+
+    # 4. Disabled in GrishaKey
+    _refuse_disabled(db_connection, user, login_value, ip_address, detail)
+
+    # 5. Username and email come from AD
+    _sync_ad_profile(db_connection, user["user_id"], ad_user)
+
+    return ADProof(user_id=user["user_id"], ad_guid=ad_user.guid, login_value=login_value,
+                   username=ad_user.username, created_at=time.time())
+
+
+def ad_unlock(db_connection: sqlite3.Connection, proof: ADProof, master_password: str, ip_address: str | None,
+              ad_config: ad.ADConfig, via: str = "web", max_age_seconds: float = AD_WEB_PROOF_SECONDS,
+              recheck_ad: bool = True) -> Session:
+    # Step 2 of a domain sign-in: the master password unlocks the vault, exactly like a local account.
+    # recheck_ad asks AD (service account only, no user password) that the person is still enabled and
+    # in the group, so a remembered step 1 never outlives someone's access.
+    # Too old, or AD says no → ADProofExpired (the caller goes back to step 1).
+    detail = _ad_detail(via)
+    login_value = proof.login_value
+
+    if time.time() - proof.created_at > max_age_seconds:
+        raise ADProofExpired()
+
+    # Same lockout as the local sign-in
+    if _ad_locked(db_connection, login_value, ip_address):
+        storage.add_audit(db_connection, "login_locked", ip=ip_address, detail=detail)
+        raise AccountLockedError("Too many login attempts")
+
+    ad_user = None
+    if recheck_ad:
+        try:
+            ad_user = ad.check_account(ad_config, proof.ad_guid)
+        except ad.ADError:
+            storage.add_audit(db_connection, "ad_unreachable", ip=ip_address, detail=detail)
+            raise
+        if ad_user is None:
+            storage.add_audit(db_connection, "login_failed", ip=ip_address,
+                              detail=f"{detail}, no longer allowed in the domain")
+            raise ADProofExpired()
+
+    user = storage.get_user_by_ad_guid(db_connection, proof.ad_guid)
+    if user is None or user["user_id"] != proof.user_id:
+        raise ADProofExpired()
+    _refuse_disabled(db_connection, user, login_value, ip_address, detail)
+    if ad_user is not None:
+        _sync_ad_profile(db_connection, user["user_id"], ad_user)
+
+    # The master password, checked exactly like the local sign-in
+    if not crypto.verify_password(user["password_hash"], master_password):
+        storage.record_login_attempt(db_connection, ip_address, login_value, 0)
+        storage.add_audit(db_connection, "login_failed", target_user_id=user["user_id"],
+                          ip=ip_address, detail=detail)
+        raise InvalidCredentialsError("Incorrect master password")
+    session = _open_session(user, master_password)
+
+    # Signed in
+    storage.record_login_attempt(db_connection, ip_address, login_value, 1)
     storage.set_last_login(db_connection, user["user_id"], _now())
     storage.add_audit(db_connection, "login_success", actor_user_id=user["user_id"],
-                      target_user_id=user["user_id"], ip=ip_address, detail=f"via {via}")
+                      target_user_id=user["user_id"], ip=ip_address, detail=detail)
+    return session
 
-    # Return the session data to the caller (server code)
-    # DEK stays in server memory, never stored in the DB or remembered after logout
-    return Session(user["user_id"], user["role"], private_key, user["private_key_nonce"], user["public_key"])
+
+def ad_login(db_connection: sqlite3.Connection, login: str, domain_password: str, master_password: str,
+             ip_address: str | None, ad_config: ad.ADConfig, via: str = "web") -> Session:
+    # Both steps at once (used right after setting up a vault, and by older extensions that send both
+    # passwords). No account yet → ADSetupRequired (the caller asks for a master password).
+    proof = ad_verify(db_connection, login, domain_password, ip_address, ad_config, via)
+    # AD was asked just now, so no need to ask again
+    return ad_unlock(db_connection, proof, master_password, ip_address, ad_config, via, recheck_ad=False)
+
+
+def ad_create_account(db_connection: sqlite3.Connection, proof: ADProof, master_password: str,
+                      ip_address: str | None, ad_config: ad.ADConfig) -> tuple[str, str]:
+    # First AD sign-in: creates the account with the master password, using the same key setup as
+    # register. proof is ADSetupRequired.proof from step 1 (no password in it).
+    # Returns (user_id, recovery code); the code is shown once and never stored.
+    # Sign-ups being closed doesn't block this: being in the AD group is the permission.
+    login_value = proof.login_value
+    detail = "via AD"
+
+    if proof.domain_password_hash is None or time.time() - proof.created_at > AD_WEB_PROOF_SECONDS:
+        raise ADProofExpired()
+
+    if _ad_locked(db_connection, login_value, ip_address):
+        storage.add_audit(db_connection, "login_locked", ip=ip_address, detail=detail)
+        raise AccountLockedError("Too many login attempts")
+
+    # Never trust an earlier step: ask AD again (service account) that they're still enabled and in the group
+    try:
+        ad_user = ad.check_account(ad_config, proof.ad_guid)
+    except ad.ADError:
+        storage.add_audit(db_connection, "ad_unreachable", ip=ip_address, detail=detail)
+        raise
+    if ad_user is None:
+        storage.add_audit(db_connection, "login_failed", ip=ip_address,
+                          detail=f"{detail}, no longer allowed in the domain")
+        raise ADProofExpired()
+
+    if storage.get_user_by_ad_guid(db_connection, ad_user.guid) is not None:
+        raise UserExistsError(AD_ALREADY_SET_UP_MESSAGE)
+    # A local account with the same email or username is never linked automatically
+    if storage.get_user_by_email(db_connection, ad_user.email) is not None:
+        storage.add_audit(db_connection, "ad_link_refused", ip=ip_address, detail="email already in use")
+        raise UserExistsError(AD_EMAIL_TAKEN_MESSAGE)
+    if storage.get_user_id_by_username(db_connection, ad_user.username) is not None:
+        storage.add_audit(db_connection, "ad_link_refused", ip=ip_address, detail="username already in use")
+        raise UserExistsError(AD_USERNAME_TAKEN_MESSAGE)
+
+    # The master password: different from the domain password, and the normal rules
+    if crypto.verify_password(proof.domain_password_hash, master_password):
+        raise PasswordComplexityError(AD_SAME_PASSWORD_MESSAGE)
+    if len(master_password) < 12:
+        raise PasswordComplexityError("Password must be at least 12 characters")
+    elif len(master_password) > 256:
+        raise PasswordComplexityError("Password must not be more than 256 characters")
+
+    user_id, role = _create_account(db_connection, ad_user.username, ad_user.email, master_password,
+                                    ad_guid=ad_user.guid)
+    storage.add_audit(db_connection, "register", actor_user_id=user_id, target_user_id=user_id,
+                      ip=ip_address, detail="via AD, first account, made admin" if role == "admin" else detail)
+    code = create_recovery_code(db_connection, user_id, master_password)
+    return user_id, code
 
 
 def get_profile(db_connection: sqlite3.Connection, user_id: str) -> dict | None:
@@ -229,6 +473,12 @@ def get_profile(db_connection: sqlite3.Connection, user_id: str) -> dict | None:
     if user is None:
         return None
     return {"username": user["username"], "email": user["email"]}
+
+
+def is_ad_account(db_connection: sqlite3.Connection, user_id: str) -> bool:
+    # True if this account signs in through Active Directory
+    account = storage.get_user_account(db_connection, user_id)
+    return account is not None and account["auth_source"] == "ad"
 
 
 def verify_master_password(db_connection: sqlite3.Connection, user_id: str, password: str) -> bool:
@@ -248,6 +498,10 @@ def update_profile(db_connection: sqlite3.Connection, user_id: str, current_pass
         raise ValueError("Username can't be empty.")
     if "@" not in email or email.startswith("@") or email.endswith("@"):
         raise ValueError("Enter a valid email address.")
+
+    # AD accounts get their username and email from the domain
+    if is_ad_account(db_connection, user_id):
+        raise ValueError(AD_PROFILE_MANAGED_MESSAGE)
 
     # Prove it's really them before changing how they sign in
     user = storage.get_user_by_id(db_connection, user_id)
@@ -331,9 +585,13 @@ def create_recovery_code(db_connection: sqlite3.Connection, user_id: str, passwo
 
 
 def recover_account(db_connection: sqlite3.Connection, email: str, code: str, new_password: str,
-                    ip_address: str | None = None) -> str:
+                    ip_address: str | None = None, ad_config: ad.ADConfig | None = None,
+                    domain_password: str | None = None) -> str:
     # Forgot password: the recovery code unlocks the DEK, the DEK gets locked with the new password,
     # and a NEW recovery code is issued (the used one stops working). Returns the new code.
+    # domain_password set → an AD account: email is the domain username, and AD must accept the
+    # domain password first (someone removed from the domain can't use a recovery code to get back in).
+    # The recovery code then resets the MASTER password, as for local accounts.
 
     # Same lockout as login
     if (storage.count_recent_logins_by_ip_address(db_connection, ip_address, 15) >= MAX_FAILED_LOGIN_ATTEMPTS
@@ -346,7 +604,17 @@ def recover_account(db_connection: sqlite3.Connection, email: str, code: str, ne
     if len(new_password) < 12 or len(new_password) > 256:
         raise PasswordComplexityError("Password must be at least 12 and no more than 256 characters long.")
 
-    row = storage.get_user_recovery_by_email(db_connection, email)
+    if domain_password is not None:
+        if ad_config is None:
+            raise InvalidCredentialsError("Incorrect username or recovery code")
+        ad_user = _ad_check(db_connection, email.strip(), domain_password, ip_address, ad_config, "via recovery (AD)")
+        linked = storage.get_user_by_ad_guid(db_connection, ad_user.guid)
+        row = None if linked is None else storage.get_user_recovery_by_email(db_connection, linked["email"])
+    else:
+        row = storage.get_user_recovery_by_email(db_connection, email)
+        # AD accounts recover only with their domain password: treated like an unknown email here
+        if row is not None and is_ad_account(db_connection, row["user_id"]):
+            row = None
 
     # Unknown email, or no code ever created: same error, same slow work, so neither can be detected
     if row is None or row["recovery_salt"] is None:

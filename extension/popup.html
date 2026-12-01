@@ -34,15 +34,37 @@
     <!-- Sign in -->
     <form id="login" class="center hidden">
       <div class="brand brand-lg">Grisha<span>Key</span></div>
-      <p class="subtitle">Sign in to your vault</p>
-      <label for="email">Email</label>
-      <input id="email" type="email" autocomplete="username" required>
-      <label for="password">Master password</label>
-      <div class="field-wrap">
-        <input id="password" type="password" autocomplete="current-password" required>
-        <button class="icon-btn" id="pw-show" type="button" aria-label="Show password"></button>
+      <p class="subtitle" id="login-subtitle">Sign in to your vault</p>
+      <!-- Shown only when the server has Active Directory sign-in on -->
+      <div class="gen-mode hidden" id="login-mode" role="group" aria-label="Account type">
+        <button type="button" class="gen-mode-btn" id="login-mode-domain" aria-pressed="true">Organization account</button>
+        <button type="button" class="gen-mode-btn" id="login-mode-local" aria-pressed="false">GrishaKey account</button>
       </div>
-      <button class="primary" type="submit" style="margin-top: 22px;">Sign in</button>
+      <!-- One line that explains the choice (filled with textContent) -->
+      <p class="field-hint hidden" id="login-mode-hint"></p>
+      <!-- Step 2 of a domain sign-in: who passed step 1 (filled with textContent) -->
+      <div id="unlock-info" class="hidden">
+        <p class="field-hint" id="signed-in-as"></p>
+      </div>
+      <div id="email-wrap">
+        <label for="email" id="email-label">Email</label>
+        <input id="email" type="email" autocomplete="username" required>
+      </div>
+      <div id="domain-pw-wrap" class="hidden">
+        <label for="domain-password" id="domain-password-label">Organization password</label>
+        <input id="domain-password" type="password" autocomplete="off" maxlength="256">
+        <p class="field-hint" id="domain-password-hint"></p>
+      </div>
+      <div id="master-wrap">
+        <label for="password">Master password</label>
+        <div class="field-wrap">
+          <input id="password" type="password" autocomplete="current-password" required>
+          <button class="icon-btn" id="pw-show" type="button" aria-label="Show password"></button>
+        </div>
+        <p class="field-hint hidden" id="master-hint"></p>
+      </div>
+      <button class="primary" type="submit" id="login-submit" style="margin-top: 22px;">Sign in</button>
+      <button class="link-btn hidden" type="button" id="use-other">Use a different account</button>
       <p class="msg error hidden" id="login-error"></p>
     </form>
 

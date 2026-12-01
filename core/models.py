@@ -12,6 +12,19 @@ class Session:
     private_key_nonce: bytes = field(repr=False)
     public_key: bytes = field(repr=False)
 
+# Proof that AD accepted someone's domain password (step 1 of a domain sign-in).
+# Never holds a password: only who passed, and when. Step 2 (the master password) needs it.
+@dataclass
+class ADProof:
+    user_id: str
+    ad_guid: str
+    login_value: str        # what they typed, for the lockout count
+    username: str           # their AD username, to show "Signed in as ..."
+    created_at: float
+    # First sign-in only: a one-way hash of the domain password, so the new master password can be
+    # checked against it without keeping the password itself
+    domain_password_hash: str | None = field(default=None, repr=False)
+
 # One decrypted vault entry, ready for the UI
 @dataclass
 class VaultEntry:

@@ -2,7 +2,7 @@ import secrets
 import threading
 import time
 import os
-from core.models import Session
+from core.models import ADProof, Session
 from core.config import env_int
 
 # MIN 1 minutes and MAX 24 hours
@@ -51,6 +51,35 @@ def get(token: str, now: float | None = None) -> Session | None:
         _sessions[token] = (session, now, created_at)
 
         return session
+
+
+# ---------- Remembered domain sign-ins (the extension's step 1) ----------
+# proof token → ADProof. Kept in memory only, so a server restart forgets them (people sign in to AD again).
+# Ends after MAX_LIFETIME_SECONDS; every unlock also re-checks with AD that the person is still allowed in.
+_ad_proofs: dict[str, ADProof] = {}
+
+
+def create_ad_proof(proof: ADProof) -> str:
+    with _lock:
+        token = secrets.token_urlsafe(32)
+        _ad_proofs[token] = proof
+        return token
+
+
+def get_ad_proof(token: str, now: float | None = None) -> ADProof | None:
+    with _lock:
+        proof = _ad_proofs.get(token)
+        if proof is None:
+            return None
+        if (now or time.time()) - proof.created_at > MAX_LIFETIME_SECONDS:
+            _ad_proofs.pop(token, None)
+            return None
+        return proof
+
+
+def destroy_ad_proof(token: str) -> None:
+    with _lock:
+        _ad_proofs.pop(token, None)
 
 
 def destroy(token: str) -> None:

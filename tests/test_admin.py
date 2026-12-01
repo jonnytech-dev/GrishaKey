@@ -150,8 +150,8 @@ class Test_List_Users:
     def test_list_users_has_no_secret_fields(self, three):
         db_connection, (_, jon), (amy_id, _), _ = three
         auth.create_recovery_code(db_connection, amy_id, PASSWORD)
-        users = admin.list_users(db_connection, jon)
-        assert len(users) == 3
+        users, total = admin.list_users(db_connection, jon)
+        assert len(users) == 3 and total == 3
         for user in users:
             for field in SECRET_FIELDS:
                 assert field not in user
@@ -169,7 +169,7 @@ class Test_List_Users:
     def test_list_users_details(self, three):
         db_connection, (jon_id, jon), _, _ = three
         sharing.create_vault(db_connection, jon, "Work")
-        me = next(u for u in admin.list_users(db_connection, jon) if u["user_id"] == jon_id)
+        me = next(u for u in admin.list_users(db_connection, jon)[0] if u["user_id"] == jon_id)
         assert me["vaults_owned"] == 2          # Personal + Work
         assert me["last_login_at"] is not None
         assert me["disabled_at"] is None
@@ -354,7 +354,7 @@ class Test_No_Access_To_Contents:
         personal = sharing.list_vaults(db_connection, amy)[0].vault_id
         vault.add_entry(db_connection, amy, personal, "Bank", "https://bank.example",
                         "amy", "Amy-Bank-Pw!99", "pin 1234")
-        text = repr(admin.list_users(db_connection, jon)) + repr(admin.list_activity(db_connection, jon))
+        text = repr(admin.list_users(db_connection, jon)) + repr(admin.list_activity(db_connection, jon, "all", 1, 200))
         for leaked in ("Amy-Bank-Pw!99", "Bank", "bank.example", "pin 1234", "Personal"):
             assert leaked not in text
 
@@ -368,7 +368,7 @@ class Test_Audit:
             auth.login(db_connection, "amy@gmail.com", "wr0ng!password-1")
         with pytest.raises(auth.InvalidCredentialsError):
             auth.login(db_connection, "nobody@gmail.com", "wr0ng!password-1")
-        rows = admin.list_activity(db_connection, jon)
+        rows, _ = admin.list_activity(db_connection, jon, "all", 1, 200)
         success = [r for r in rows if r["action"] == "login_success" and r["target_user_id"] == amy_id]
         failed = [r for r in rows if r["action"] == "login_failed"]
         assert success and success[0]["detail"] == "via web"
@@ -384,7 +384,7 @@ class Test_Audit:
         admin.set_registration_open(db_connection, jon, True)
         admin.delete_user(db_connection, jon, eve_id)
 
-        rows = admin.list_activity(db_connection, jon)
+        rows, _ = admin.list_activity(db_connection, jon, "all", 1, 200)
         mine = {r["action"] for r in rows if r["actor_user_id"] == jon_id}
         for action in ("user_disabled", "user_enabled", "role_changed", "registration_closed",
                        "registration_opened", "user_deleted"):
@@ -399,13 +399,12 @@ class Test_Audit:
             auth.recover_account(db_connection, "amy@gmail.com", "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", "n3w-password-12345")
         auth.recover_account(db_connection, "amy@gmail.com", code, "n3w-password-12345")
         auth.change_password(db_connection, amy_id, "n3w-password-12345", PASSWORD)
-        auth.record_logout(db_connection, amy_id, via="web")
         admin.disable_user(db_connection, jon, amy_id)
         with pytest.raises(auth.AccountDisabledError):
             auth.login(db_connection, "amy@gmail.com", PASSWORD)
 
-        actions = {r["action"] for r in admin.list_activity(db_connection, jon) if r["target_user_id"] == amy_id}
-        for action in ("register", "recovery_failed", "recovery_used", "password_changed", "logout",
+        actions = {r["action"] for r in admin.list_activity(db_connection, jon, "all", 1, 200)[0] if r["target_user_id"] == amy_id}
+        for action in ("register", "recovery_failed", "recovery_used", "password_changed",
                        "login_disabled"):
             assert action in actions
 
@@ -416,7 +415,7 @@ class Test_Audit:
             auth.login(db_connection, "amy@gmail.com", "wr0ng!password-1")
         with pytest.raises(auth.AccountLockedError):
             auth.login(db_connection, "amy@gmail.com", PASSWORD)
-        rows = admin.list_activity(db_connection, jon)
+        rows, _ = admin.list_activity(db_connection, jon, "all", 1, 200)
         assert any(r["action"] == "login_locked" and r["target_user_id"] == amy_id for r in rows)
 
     # No detail ever holds a password, recovery code, email, or key
@@ -429,7 +428,7 @@ class Test_Audit:
         admin.disable_user(db_connection, jon, eve_id)
         admin.delete_user(db_connection, jon, eve_id)
 
-        rows = admin.list_activity(db_connection, jon)
+        rows, _ = admin.list_activity(db_connection, jon, "all", 1, 200)
         assert rows
         for row in rows:
             for value in row.values():
@@ -470,18 +469,169 @@ class Test_API:
         assert response.status_code == 403
         assert response.json()["detail"] == auth.DISABLED_MESSAGE
 
-    def test_extension_sign_in_and_logout_are_logged(self, client):
+    # Extension sign-ins are logged; sign-outs are not (too noisy)
+    def test_extension_sign_in_is_logged_but_not_logout(self, client):
         test_client, db_path, jon, amy_id = client
         token = test_client.post("/api/v1/login", json={"email": "amy@gmail.com", "password": PASSWORD}).json()["token"]
         test_client.post("/api/v1/logout", headers={"Authorization": f"Bearer {token}"})
 
         db_connection = storage.db_connect(db_path)
-        rows = admin.list_activity(db_connection, jon)
+        rows, _ = admin.list_activity(db_connection, jon, "all", 1, 200)
         db_connection.close()
         assert any(r["action"] == "login_success" and r["detail"] == "via extension" for r in rows)
-        assert any(r["action"] == "logout" and r["target_user_id"] == amy_id and r["detail"] == "via extension"
-                   for r in rows)
+        assert not any(r["action"] == "logout" for r in rows)
 
     # No admin routes in the API
     def test_no_admin_routes(self):
         assert not any("admin" in route.path for route in api.router.routes)
+
+
+# ========== Account type (Local / AD) ==========
+
+class Test_Auth_Source:
+    # New accounts are Local, and the column is in list_users rows
+    def test_new_accounts_are_local(self, three):
+        db_connection, (_, jon), _, _ = three
+        users, _ = admin.list_users(db_connection, jon)
+        assert users and all(u["auth_source"] == "local" for u in users)
+        for user in users:
+            for field in SECRET_FIELDS:
+                assert field not in user
+
+    # Accounts made before the column existed get 'local' from the migration
+    def test_existing_accounts_become_local(self, tmp_path):
+        db_connection = storage.db_connect(tmp_path / "old.db")
+        db_connection.execute("""CREATE TABLE users(
+            user_id TEXT NOT NULL PRIMARY KEY, username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+            encrypted_dek BLOB NOT NULL, encrypted_dek_nonce BLOB NOT NULL, kek_salt BLOB NOT NULL,
+            public_key BLOB NOT NULL, encrypted_private_key BLOB NOT NULL, private_key_nonce BLOB NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        db_connection.execute("INSERT INTO users (user_id, username, email, password_hash, encrypted_dek, "
+                              "encrypted_dek_nonce, kek_salt, public_key, encrypted_private_key, private_key_nonce) "
+                              "VALUES ('old', 'old', 'old@gmail.com', 'x', x'00', x'00', x'00', x'00', x'00', x'00')")
+        db_connection.commit()
+        storage.create_tables(db_connection)
+        assert db_connection.execute("SELECT auth_source FROM users WHERE user_id = 'old'").fetchone()[0] == "local"
+        db_connection.close()
+
+
+# ========== Users: search and paging ==========
+
+class Test_User_Search_And_Paging:
+    @pytest.fixture
+    def many(self, tmp_path):
+        # An admin plus 13 users written straight to the DB (registering them would be slow)
+        db_connection = setup_db(tmp_path)
+        _, jon = make_session(db_connection, "jon")
+        for i in range(12):
+            raw_user(db_connection, f"user{i:02d}", "2025-01-01 00:00:00")
+        raw_user(db_connection, "Kim_Lee", "2025-01-01 00:00:00")
+        yield db_connection, jon
+        db_connection.close()
+
+    def test_search_by_username_and_email_any_case(self, three):
+        db_connection, (_, jon), (amy_id, _), _ = three
+        rows, total = admin.list_users(db_connection, jon, search="AM")
+        assert total == 1 and rows[0]["user_id"] == amy_id
+        rows, total = admin.list_users(db_connection, jon, search="eve@GMAIL")
+        assert total == 1 and rows[0]["username"] == "eve"
+        rows, total = admin.list_users(db_connection, jon, search="nobody-matches")
+        assert rows == [] and total == 0
+
+    def test_wildcards_are_literal(self, many):
+        db_connection, jon = many
+        assert admin.list_users(db_connection, jon, search="%") == ([], 0)
+        assert admin.list_users(db_connection, jon, search="\\") == ([], 0)
+        # "_" only matches a real underscore (Kim_Lee), not any one character
+        rows, total = admin.list_users(db_connection, jon, search="_")
+        assert total == 1 and rows[0]["username"] == "Kim_Lee"
+
+    def test_search_is_trimmed_and_capped(self, three):
+        db_connection, (_, jon), _, _ = three
+        assert admin.list_users(db_connection, jon, search="  amy  ")[1] == 1
+        assert admin.list_users(db_connection, jon, search="a" * 500)[1] == 0
+
+    # 13 users, 10 per page: 10 on page 1, 3 on page 2
+    def test_thirteen_users(self, tmp_path):
+        db_connection = setup_db(tmp_path)
+        _, jon = make_session(db_connection, "jon")
+        for i in range(12):
+            raw_user(db_connection, f"user{i:02d}", "2025-01-01 00:00:00")
+        page1, total = admin.list_users(db_connection, jon, page=1, per_page=10)
+        page2, _ = admin.list_users(db_connection, jon, page=2, per_page=10)
+        assert total == 13 and len(page1) == 10 and len(page2) == 3
+        assert not {u["user_id"] for u in page1} & {u["user_id"] for u in page2}
+        names = [u["username"] for u in page1 + page2]
+        assert names == sorted(names, key=str.lower)
+        db_connection.close()
+
+    def test_bad_page_size_and_page_fall_back(self, many):
+        db_connection, jon = many
+        assert len(admin.list_users(db_connection, jon, per_page=1000)[0]) == 10
+        assert len(admin.list_users(db_connection, jon, per_page=25)[0]) == 14
+        assert len(admin.list_users(db_connection, jon, page=0)[0]) == 10
+        assert len(admin.list_users(db_connection, jon, page=-5)[0]) == 10
+
+
+# ========== Activity: filter, paging, retention ==========
+
+class Test_Activity_Filter_And_Paging:
+    def test_important_hides_normal_sign_ins(self, three):
+        db_connection, (_, jon), (amy_id, _), _ = three
+        admin.disable_user(db_connection, jon, amy_id)
+        rows, total = admin.list_activity(db_connection, jon)          # "important" is the default
+        actions = {r["action"] for r in rows}
+        assert "login_success" not in actions and "user_disabled" in actions
+        assert total == storage.count_audit(db_connection, "important")
+
+    def test_signins_shows_only_sign_in_events(self, three):
+        db_connection, (_, jon), _, _ = three
+        with pytest.raises(auth.InvalidCredentialsError):
+            auth.login(db_connection, "amy@gmail.com", "wr0ng!password-1")
+        rows, total = admin.list_activity(db_connection, jon, "signins", 1, 200)
+        assert rows and total == len(rows)
+        assert {r["action"] for r in rows} <= set(storage.SIGNIN_ACTIONS)
+        assert {"login_success", "login_failed"} <= {r["action"] for r in rows}
+
+    def test_all_includes_everything(self, three):
+        db_connection, (_, jon), _, _ = three
+        _, everything = admin.list_activity(db_connection, jon, "all")
+        assert everything == db_connection.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+
+    def test_page_sizes(self, three):
+        db_connection, (_, jon), _, _ = three
+        for _ in range(30):
+            storage.add_audit(db_connection, "user_enabled", actor_user_id=jon.user_id)
+        assert len(admin.list_activity(db_connection, jon, "all", 1, 500)[0]) == 20     # falls back to 20
+        rows, total = admin.list_activity(db_connection, jon, "all", 1, 200)
+        assert len(rows) == total > 30
+        page2, _ = admin.list_activity(db_connection, jon, "all", 2, 20)
+        assert len(page2) == total - 20
+
+    def test_unknown_category_falls_back_to_important(self, three):
+        db_connection, (_, jon), _, _ = three
+        rows, _ = admin.list_activity(db_connection, jon, "everything-please", 1, 200)
+        assert rows and all(r["action"] != "login_success" for r in rows)
+
+    # Signing out (web or extension) no longer writes anything
+    def test_no_sign_out_entries(self, three):
+        db_connection, _, _, _ = three
+        assert not hasattr(auth, "record_logout")
+        assert db_connection.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'logout'").fetchone()[0] == 0
+
+    def test_retention_deletes_only_old_entries(self, three):
+        db_connection = three[0]
+        db_connection.execute("INSERT INTO audit_log (at, action) VALUES (datetime('now', '-100 days'), 'old')")
+        db_connection.execute("INSERT INTO audit_log (at, action) VALUES (datetime('now', '-10 days'), 'recent')")
+        db_connection.commit()
+        assert storage.delete_old_audit(db_connection, 90) == 1
+        actions = {row[0] for row in db_connection.execute("SELECT action FROM audit_log")}
+        assert "old" not in actions and "recent" in actions and "login_success" in actions
+
+    def test_updated_functions_still_need_admin(self, three):
+        db_connection, _, (_, amy), _ = three
+        with pytest.raises(PermissionError):
+            admin.list_users(db_connection, amy, search="jon", page=2, per_page=25)
+        with pytest.raises(PermissionError):
+            admin.list_activity(db_connection, amy, "all", 1, 200)

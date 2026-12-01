@@ -14,16 +14,36 @@
   <form id="signin" class="signin hidden" autocomplete="on">
     <div class="signin-head">
       <div class="brand brand-md">Grisha<span>Key</span></div>
-      <p class="signin-sub">Sign in to fill your logins</p>
+      <p class="signin-sub" id="si-sub">Sign in to fill your logins</p>
     </div>
-    <label for="si-email">Email</label>
-    <input id="si-email" type="email" autocomplete="username" required maxlength="320">
-    <label for="si-password">Master password</label>
-    <div class="field-wrap">
-      <input id="si-password" type="password" autocomplete="current-password" required maxlength="256">
-      <button type="button" class="eye-btn" id="si-show" aria-label="Show password"></button>
+    <!-- Shown only when the server has Active Directory sign-in on -->
+    <div class="si-mode hidden" id="si-mode" role="group" aria-label="Account type">
+      <button type="button" class="si-mode-btn" id="si-mode-domain" aria-pressed="true">Organization account</button>
+      <button type="button" class="si-mode-btn" id="si-mode-local" aria-pressed="false">GrishaKey account</button>
+    </div>
+    <!-- One line that explains the choice (filled with textContent) -->
+    <p class="si-hint hidden" id="si-mode-hint"></p>
+    <!-- Step 2 of a domain sign-in: who passed step 1 (filled with textContent) -->
+    <p class="si-hint hidden" id="si-signed-in-as"></p>
+    <div id="si-email-wrap">
+      <label for="si-email" id="si-email-label">Email</label>
+      <input id="si-email" type="email" autocomplete="username" required maxlength="320">
+    </div>
+    <div id="si-domain-wrap" class="hidden">
+      <label for="si-domain-password" id="si-domain-label">Organization password</label>
+      <input id="si-domain-password" type="password" autocomplete="off" maxlength="256">
+      <p class="si-hint" id="si-domain-hint"></p>
+    </div>
+    <div id="si-master-wrap">
+      <label for="si-password">Master password</label>
+      <div class="field-wrap">
+        <input id="si-password" type="password" autocomplete="current-password" required maxlength="256">
+        <button type="button" class="eye-btn" id="si-show" aria-label="Show password"></button>
+      </div>
+      <p class="si-hint hidden" id="si-master-hint"></p>
     </div>
     <button type="submit" class="signin-btn" id="si-submit">Sign in</button>
+    <button type="button" class="si-link hidden" id="si-use-other">Use a different account</button>
     <p class="msg error hidden" id="si-error"></p>
   </form>
 

@@ -16,6 +16,9 @@ services:
     # Database and NiceGUI storage live here and survive rebuilds and updates
     volumes:
       - grishakey-data:/data
+      # Active Directory sign-in: mount the CA certificate that signed your domain controller's
+      # LDAPS certificate (read-only), and set AD_CA_CERT=/data/ad-ca.cer in .env
+      # - ./ad-ca.cer:/data/ad-ca.cer:ro
 
     # Extra hardening: no privilege escalation, no special Linux capabilities
     security_opt:

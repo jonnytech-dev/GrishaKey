@@ -35,6 +35,89 @@ function fitFrame() {
   });
 }
 
+// Domain / Local switch, shown only when the server has AD sign-in on.
+// Domain sign-in has two steps:
+//   "domain" (step 1): username + organization password → AD says yes
+//   "unlock" (step 2): master password → the vault opens
+// The background keeps step 1's proof (never a password) until the browser closes, so only step 2 is
+// asked again. Local: email + master password, as before.
+let signInMode = "local";
+let adEnabled = false;
+let orgName = "Organization";   // the server's AD_DISPLAY_NAME (always shown with textContent)
+let unlockUser = "";            // who passed step 1, for "Signed in as ..."
+
+function setSignInMode(mode) {
+  signInMode = ["domain", "unlock"].includes(mode) ? mode : "local";
+  const domain = signInMode === "domain";
+  const unlock = signInMode === "unlock";
+  $("si-mode-domain").setAttribute("aria-pressed", String(signInMode !== "local"));
+  $("si-mode-local").setAttribute("aria-pressed", String(signInMode === "local"));
+  $("si-email-label").textContent = domain ? "Username" : "Email";
+  $("si-email").type = domain ? "text" : "email";
+  $("si-email").placeholder = domain ? "e.g. maria or maria@yourdomain" : "";
+  $("si-email").required = !unlock;
+  $("si-email-wrap").classList.toggle("hidden", unlock);
+  $("si-domain-wrap").classList.toggle("hidden", !domain);
+  $("si-domain-password").required = domain;
+  // Step 1 asks only for the organization password; the master password comes next
+  $("si-master-wrap").classList.toggle("hidden", domain);
+  $("si-password").required = !domain;
+  $("si-signed-in-as").textContent = `Signed in to ${orgName} as ${unlockUser || "you"}.`;
+  $("si-signed-in-as").classList.toggle("hidden", !unlock);
+  $("si-use-other").classList.toggle("hidden", !unlock);
+  $("si-mode").classList.toggle("hidden", !adEnabled || unlock);
+  $("si-sub").textContent = unlock ? "Unlock your vault" : "Sign in to fill your logins";
+  $("si-submit").textContent = submitLabel();
+  // One short line that explains the choice, and the hint under the master password (AD only)
+  $("si-mode-hint").textContent = domain ? `Your ${orgName} computer sign-in` : "Made in GrishaKey with an email";
+  $("si-mode-hint").classList.toggle("hidden", !adEnabled || unlock);
+  $("si-master-hint").classList.toggle("hidden", !unlock);
+  fitFrame();
+}
+
+function submitLabel() {
+  return signInMode === "domain" ? "Continue" : signInMode === "unlock" ? "Unlock" : "Sign in";
+}
+
+async function loadAuthInfo() {
+  const reply = await send({ type: "gk-auth-info" });
+  adEnabled = reply?.ad_enabled === true;
+  if (typeof reply?.ad_display_name === "string" && reply.ad_display_name.trim()) {
+    orgName = reply.ad_display_name.trim().slice(0, 40);
+  }
+  $("si-mode-domain").textContent = `${orgName} account`;
+  $("si-domain-label").textContent = `${orgName} password`;
+  $("si-domain-hint").textContent = `The same one you use on ${orgName} computers.`;
+  $("si-master-hint").textContent = `Your own vault password. Not your ${orgName} password.`;
+  $("si-mode").classList.toggle("hidden", !adEnabled);
+  // A remembered step 1 (until the browser closes): ask only for the master password
+  if (adEnabled && reply?.unlock_user) {
+    unlockUser = reply.unlock_user;
+    setSignInMode("unlock");
+    $("si-password").focus();
+    return;
+  }
+  // The last choice (a preference only, never a username or password); default: the organization tab
+  const { signInChoice } = await chrome.storage.local.get("signInChoice");
+  setSignInMode(adEnabled ? (signInChoice === "local" ? "local" : "domain") : "local");
+}
+
+function chooseSignInMode(mode) {
+  setSignInMode(mode);
+  chrome.storage.local.set({ signInChoice: signInMode });
+}
+
+$("si-mode-domain").addEventListener("click", () => chooseSignInMode("domain"));
+$("si-mode-local").addEventListener("click", () => chooseSignInMode("local"));
+$("si-use-other").addEventListener("click", async () => {
+  $("si-error").classList.add("hidden");
+  $("si-password").value = "";
+  await send({ type: "gk-ad-forget" });
+  unlockUser = "";
+  setSignInMode("domain");
+  $("si-email").focus();
+});
+
 function showSignIn(errorText = "") {
   $("list-area").classList.add("hidden");
   $("head-brand").classList.add("hidden");
@@ -46,6 +129,7 @@ function showSignIn(errorText = "") {
   }
   $("si-email").focus();
   fitFrame();
+  loadAuthInfo();
 }
 
 function showList() {
@@ -222,14 +306,33 @@ $("signin").addEventListener("submit", async (event) => {
   $("si-error").classList.add("hidden");
   $("si-submit").disabled = true;
   $("si-submit").textContent = "Signing in…";
-  const reply = await send({ type: "gk-login", email: $("si-email").value.trim(), password: $("si-password").value });
-  $("si-submit").disabled = false;
-  $("si-submit").textContent = "Sign in";
+  // Each step sends only its own password, which is cleared right away and never stored
+  let payload;
+  if (signInMode === "domain") {
+    payload = { type: "gk-ad-verify", username: $("si-email").value.trim(), domainPassword: $("si-domain-password").value };
+  } else if (signInMode === "unlock") {
+    payload = { type: "gk-ad-unlock", masterPassword: $("si-password").value };
+  } else {
+    payload = { type: "gk-login", email: $("si-email").value.trim(), password: $("si-password").value };
+  }
   $("si-password").value = "";
+  $("si-domain-password").value = "";
+  const reply = await send(payload);
+  $("si-submit").disabled = false;
+  $("si-submit").textContent = submitLabel();
   if (reply?.error) {
+    // Step 1 is too old or no longer allowed: start over
+    if (reply.restart) { unlockUser = ""; setSignInMode("domain"); }
     $("si-error").replaceChildren(reply.error);
     $("si-error").classList.remove("hidden");
     fitFrame();
+    return;
+  }
+  // Step 1 passed: now the master password
+  if (payload.type === "gk-ad-verify") {
+    unlockUser = reply.username || "";
+    setSignInMode("unlock");
+    $("si-password").focus();
     return;
   }
   await loadLogins();

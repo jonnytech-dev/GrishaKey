@@ -272,12 +272,126 @@ $("search").addEventListener("keydown", (event) => {
   }
 });
 
+// Domain / Local switch on the sign-in form, shown only when the server has AD sign-in on.
+// Domain sign-in has two steps:
+//   "domain" (step 1): username + organization password → AD says yes → a proof token
+//   "unlock" (step 2): master password → the vault opens
+// The proof (never a password) is kept in memory-only session storage, so until the browser closes
+// only step 2 is asked. Local: email + master password, as before.
+let loginMode = "local";
+let adEnabled = false;
+let orgName = "Organization";   // the server's AD_DISPLAY_NAME (always shown with textContent)
+
+function setLoginMode(mode) {
+  loginMode = ["domain", "unlock"].includes(mode) ? mode : "local";
+  const domain = loginMode === "domain";
+  const unlock = loginMode === "unlock";
+  $("login-mode-domain").setAttribute("aria-pressed", String(!(loginMode === "local")));
+  $("login-mode-local").setAttribute("aria-pressed", String(loginMode === "local"));
+  $("email-label").textContent = domain ? "Username" : "Email";
+  $("email").type = domain ? "text" : "email";
+  $("email").placeholder = domain ? "e.g. maria or maria@yourdomain" : "";
+  $("email").required = !unlock;
+  $("email-wrap").classList.toggle("hidden", unlock);
+  $("domain-pw-wrap").classList.toggle("hidden", !domain);
+  $("domain-password").required = domain;
+  // Step 1 asks only for the organization password; the master password comes next
+  $("master-wrap").classList.toggle("hidden", domain);
+  $("password").required = !domain;
+  $("unlock-info").classList.toggle("hidden", !unlock);
+  $("use-other").classList.toggle("hidden", !unlock);
+  $("login-mode").classList.toggle("hidden", !adEnabled || unlock);
+  $("login-subtitle").textContent = unlock ? "Unlock your vault" : "Sign in to your vault";
+  $("login-submit").textContent = domain ? "Continue" : unlock ? "Unlock" : "Sign in";
+  // One line that explains the choice, and the hint under the master password (AD only)
+  $("login-mode-hint").textContent = domain ? `Your ${orgName} computer sign-in` : "Made in GrishaKey with an email";
+  $("login-mode-hint").classList.toggle("hidden", !adEnabled || unlock);
+  $("master-hint").classList.toggle("hidden", !unlock);
+}
+
+async function showUnlockStep() {
+  const { adUser } = await chrome.storage.session.get("adUser");
+  $("signed-in-as").textContent = `Signed in to ${orgName} as ${adUser || "you"}.`;
+  setLoginMode("unlock");
+  $("password").focus();
+}
+
+async function forgetDomainStep() {
+  // Ends the remembered step 1 here and on the server
+  const { adProof } = await chrome.storage.session.get("adProof");
+  await chrome.storage.session.remove(["adProof", "adUser"]);
+  if (adProof) {
+    try { await postAuth("/ad/forget", { proof: adProof }); } catch { /* it expires on its own */ }
+  }
+}
+
+// Sign-in requests without a token, keeping the HTTP status (412 = go back to step 1)
+async function postAuth(path, body) {
+  const server = await getServer();
+  let response;
+  try {
+    response = await fetch(`${server}/api/v1${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return { ok: false, status: 0, detail: "Can't reach your GrishaKey server. Check the address in Settings." };
+  }
+  const data = await response.json().catch(() => ({}));
+  const detail = typeof data.detail === "string" ? data.detail : `Sign-in failed (${response.status}). Try again.`;
+  return { ok: response.ok, status: response.status, data, detail };
+}
+
+async function loadAuthInfo() {
+  let info = {};
+  try {
+    info = await api("/auth-info");
+  } catch {
+    // Older server or unreachable: the local form, as before
+  }
+  adEnabled = info.ad_enabled === true;
+  if (typeof info.ad_display_name === "string" && info.ad_display_name.trim()) {
+    orgName = info.ad_display_name.trim().slice(0, 40);
+  }
+  $("login-mode-domain").textContent = `${orgName} account`;
+  $("domain-password-label").textContent = `${orgName} password`;
+  $("domain-password-hint").textContent = `The same one you use on ${orgName} computers.`;
+  $("master-hint").textContent = `Your own vault password. Not your ${orgName} password.`;
+  $("login-mode").classList.toggle("hidden", !adEnabled);
+  // A remembered step 1 (until the browser closes): ask only for the master password
+  const { adProof } = await chrome.storage.session.get("adProof");
+  if (adEnabled && adProof) {
+    await showUnlockStep();
+    return;
+  }
+  // The last choice (a preference only, never a username or password); default: the organization tab
+  const { signInChoice } = await chrome.storage.local.get("signInChoice");
+  setLoginMode(adEnabled ? (signInChoice === "local" ? "local" : "domain") : "local");
+}
+
+function chooseLoginMode(mode) {
+  setLoginMode(mode);
+  chrome.storage.local.set({ signInChoice: loginMode });
+}
+
+$("login-mode-domain").addEventListener("click", () => chooseLoginMode("domain"));
+$("login-mode-local").addEventListener("click", () => chooseLoginMode("local"));
+$("use-other").addEventListener("click", async () => {
+  hide("login-error");
+  $("password").value = "";
+  await forgetDomainStep();
+  setLoginMode("domain");
+  $("email").focus();
+});
+
 function showLogin() {
   setHeader(null);
   hide("list");
   hide("new");
   show("login");
   $("email").focus();
+  loadAuthInfo();
 }
 
 function handleError(err) {
@@ -288,26 +402,67 @@ function handleError(err) {
   }
 }
 
+function showLoginError(text) {
+  $("login-error").replaceChildren(icon("alert"), text);
+  show("login-error");
+}
+
 $("login").addEventListener("submit", async (event) => {
   event.preventDefault();
   hide("login-error");
+
+  // Domain step 1: the organization password goes to the server once and is never stored
+  if (loginMode === "domain") {
+    const username = $("email").value.trim();
+    const domainPassword = $("domain-password").value;
+    $("domain-password").value = "";
+    const result = await postAuth("/ad/verify", { username, domain_password: domainPassword });
+    if (!result.ok) { showLoginError(result.detail); return; }
+    await chrome.storage.session.set({ adProof: result.data.proof, adUser: result.data.username || username });
+    await showUnlockStep();
+    return;
+  }
+
+  // Domain step 2: the master password unlocks the vault
+  if (loginMode === "unlock") {
+    const masterPassword = $("password").value;
+    $("password").value = "";
+    const { adProof, adUser } = await chrome.storage.session.get(["adProof", "adUser"]);
+    if (!adProof) { setLoginMode("domain"); return; }
+    const result = await postAuth("/ad/unlock", { proof: adProof, master_password: masterPassword });
+    if (result.status === 412 || result.status === 403) {
+      // Too old, or no longer allowed in: back to step 1
+      await chrome.storage.session.remove(["adProof", "adUser"]);
+      setLoginMode("domain");
+      showLoginError(result.detail);
+      return;
+    }
+    if (!result.ok) { showLoginError(result.detail); return; }
+    await chrome.storage.session.set({ token: result.data.token, email: adUser || "" });
+    await showStartScreen();
+    return;
+  }
+
+  // Local account: email + master password, as before
+  const body = { email: $("email").value, password: $("password").value };
+  $("password").value = "";
   try {
     const { token } = await api("/login", {
       method: "POST",
-      body: JSON.stringify({ email: $("email").value, password: $("password").value }),
+      body: JSON.stringify(body),
     });
-    $("password").value = "";
     await chrome.storage.session.set({ token, email: $("email").value.trim() });
     await showStartScreen();
   } catch (err) {
-    $("login-error").replaceChildren(icon("alert"), err.message === "signed-out" ? "Incorrect email or password" : err.message);
-    show("login-error");
+    showLoginError(err.message === "signed-out" ? "Incorrect email or password" : err.message);
   }
 });
 
 $("logout").addEventListener("click", async () => {
   try { await api("/logout", { method: "POST" }); } catch { /* already signed out */ }
   await chrome.storage.session.remove(["token", "email"]);
+  // Signing out also ends the remembered domain step
+  await forgetDomainStep();
   showLogin();
 });
 

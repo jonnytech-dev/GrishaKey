@@ -13,6 +13,25 @@ async function getToken() {
   return token || null;
 }
 
+// Sign-in requests without a token, keeping the HTTP status (412 = go back to step 1)
+async function postAuth(path, body) {
+  const server = await getServer();
+  if (!server) return { ok: false, status: 0, detail: "Set your GrishaKey server in the extension's Options first." };
+  let response;
+  try {
+    response = await fetch(`${server}/api/v1${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return { ok: false, status: 0, detail: "Can't reach your GrishaKey server." };
+  }
+  const data = await response.json().catch(() => ({}));
+  const detail = typeof data.detail === "string" ? data.detail : `Sign-in failed (${response.status}). Try again.`;
+  return { ok: response.ok, status: response.status, data, detail };
+}
+
 async function api(path, options = {}) {
   const server = await getServer();
   const token = await getToken();
@@ -199,12 +218,87 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
+      // From inline.js: is Active Directory sign-in on? (decides whether to show the Domain / Local switch)
+      if (message.type === "gk-auth-info") {
+        if (!fromInline) throw new Error("Not allowed");
+        const server = await getServer();
+        let adEnabled = false;
+        let adDisplayName = "";
+        if (server) {
+          try {
+            const response = await fetch(`${server}/api/v1/auth-info`);
+            if (response.ok) {
+              const info = await response.json();
+              adEnabled = info.ad_enabled === true;
+              // Plain text only, capped like the server's setting
+              if (typeof info.ad_display_name === "string") adDisplayName = info.ad_display_name.slice(0, 40);
+            }
+          } catch {
+            // Unreachable or an older server: the local form, as before
+          }
+        }
+        // A remembered domain step 1: the dropdown asks only for the master password
+        const { adProof, adUser } = await chrome.storage.session.get(["adProof", "adUser"]);
+        sendResponse({ ad_enabled: adEnabled, ad_display_name: adDisplayName,
+                       unlock_user: adProof ? (adUser || "you") : "" });
+        return;
+      }
+
+      // From inline.js: domain sign-in step 1. The organization password goes to the server once and
+      // is never stored. The proof that comes back (no password in it) stays here, in memory-only
+      // session storage, until the browser closes; the dropdown never sees it.
+      if (message.type === "gk-ad-verify") {
+        if (!fromInline) throw new Error("Not allowed");
+        const username = typeof message.username === "string" ? message.username.slice(0, 320) : "";
+        const domainPassword = typeof message.domainPassword === "string" ? message.domainPassword.slice(0, 256) : "";
+        const result = await postAuth("/ad/verify", { username, domain_password: domainPassword });
+        if (!result.ok) throw new Error(result.detail);
+        await chrome.storage.session.set({ adProof: result.data.proof, adUser: result.data.username || username });
+        sendResponse({ ok: true, username: result.data.username || username });
+        return;
+      }
+
+      // From inline.js: domain sign-in step 2, the master password with the remembered proof
+      if (message.type === "gk-ad-unlock") {
+        if (!fromInline) throw new Error("Not allowed");
+        const masterPassword = typeof message.masterPassword === "string" ? message.masterPassword.slice(0, 256) : "";
+        const { adProof, adUser } = await chrome.storage.session.get(["adProof", "adUser"]);
+        if (!adProof) { sendResponse({ error: "Sign in again.", restart: true }); return; }
+        const result = await postAuth("/ad/unlock", { proof: adProof, master_password: masterPassword });
+        if (result.status === 412 || result.status === 403) {
+          // Too old, or no longer allowed in: back to step 1
+          await chrome.storage.session.remove(["adProof", "adUser"]);
+          sendResponse({ error: result.detail, restart: true });
+          return;
+        }
+        if (!result.ok) throw new Error(result.detail);
+        await chrome.storage.session.set({ token: result.data.token, email: adUser || "" });
+        sendResponse({ ok: true });
+        return;
+      }
+
+      // From inline.js: "Use a different account" ends the remembered domain step
+      if (message.type === "gk-ad-forget") {
+        if (!fromInline) throw new Error("Not allowed");
+        const { adProof } = await chrome.storage.session.get("adProof");
+        await chrome.storage.session.remove(["adProof", "adUser"]);
+        if (adProof) {
+          try { await postAuth("/ad/forget", { proof: adProof }); } catch { /* it expires on its own */ }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
       // From inline.js: sign in from the in-page dropdown.
       // The dropdown never keeps the token; it's stored here, in memory-only session storage.
       if (message.type === "gk-login") {
         if (!fromInline) throw new Error("Not allowed");
         const email = typeof message.email === "string" ? message.email.slice(0, 320) : "";
         const password = typeof message.password === "string" ? message.password.slice(0, 256) : "";
+        // Domain accounts only; never stored, only passed on in this one request
+        const domainPassword = typeof message.domainPassword === "string" ? message.domainPassword.slice(0, 256) : null;
+        const body = { email, password };
+        if (domainPassword !== null) body.domain_password = domainPassword;
         const server = await getServer();
         if (!server) throw new Error("Set your GrishaKey server in the extension's Options first.");
         let response;
@@ -212,12 +306,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           response = await fetch(`${server}/api/v1/login`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email, password }),
+            body: JSON.stringify(body),
           });
         } catch {
           throw new Error("Can't reach your GrishaKey server.");
         }
-        if (response.status === 401) throw new Error("Incorrect email or password");
+        if (response.status === 401) {
+          throw new Error(domainPassword !== null ? "Incorrect username or password" : "Incorrect email or password");
+        }
         if (!response.ok) {
           const body = await response.json().catch(() => ({}));
           throw new Error(typeof body.detail === "string" ? body.detail : "Sign-in failed. Try again.");

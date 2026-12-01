@@ -59,6 +59,19 @@ def create_tables(db_connection: sqlite3.Connection) -> None:
         if column not in user_columns:
             db_connection.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
 
+    # Migration: how the account signs in. 'local' = a GrishaKey password (every account today),
+    # 'ad' = Active Directory (for later). Existing and new accounts get 'local'.
+    if "auth_source" not in user_columns:
+        db_connection.execute("ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local' "
+                              "CHECK (auth_source IN ('local', 'ad'))")
+
+    # Migration: links an account to its Active Directory user (the objectGUID as hex), so the link
+    # survives a username or email change in AD. NULL for local accounts; unique when set.
+    if "ad_guid" not in user_columns:
+        db_connection.execute("ALTER TABLE users ADD COLUMN ad_guid TEXT")
+    db_connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ad_guid ON users (ad_guid) "
+                          "WHERE ad_guid IS NOT NULL")
+
     # Creates the vaults table (a vault is also a group)
     # owner_id has full control of the vault
     # member_role is what every other member of the vault can do
@@ -294,6 +307,38 @@ def get_user_by_id(db_connection: sqlite3.Connection, user_id: str) -> sqlite3.R
                kek_salt, encrypted_dek, encrypted_dek_nonce, recovery_salt
         FROM users
         WHERE user_id = ?""", (user_id,)).fetchone()
+
+
+# An Active Directory account by its AD objectGUID (hex), with what's needed to sign in
+def get_user_by_ad_guid(db_connection: sqlite3.Connection, ad_guid: str) -> sqlite3.Row | None:
+    return db_connection.execute("""
+        SELECT user_id, username, email, role, auth_source, disabled_at, password_hash, kek_salt,
+               encrypted_dek, encrypted_dek_nonce, public_key, encrypted_private_key, private_key_nonce
+        FROM users
+        WHERE ad_guid = ?""", (ad_guid,)).fetchone()
+
+
+# Mark a just-created account as an AD account linked to its AD user (no commit, caller uses "with db_connection:")
+def link_ad_account(db_connection: sqlite3.Connection, user_id: str, ad_guid: str) -> bool:
+    cursor = db_connection.execute("""
+        UPDATE users SET auth_source = 'ad', ad_guid = ?
+        WHERE user_id = ?""", (ad_guid, user_id))
+    return cursor.rowcount == 1
+
+
+# An account's id by its username (AD accounts can sign in with their domain username)
+def get_user_id_by_username(db_connection: sqlite3.Connection, username: str) -> str | None:
+    row = db_connection.execute("SELECT user_id FROM users WHERE username = ?", (username,)).fetchone()
+    return None if row is None else row["user_id"]
+
+
+# Update an AD account's username and email from AD (no commit, caller uses "with db_connection:")
+def update_ad_profile(db_connection: sqlite3.Connection, user_id: str, username: str, email: str) -> bool:
+    cursor = db_connection.execute("""
+        UPDATE users
+        SET username = ?, email = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND auth_source = 'ad'""", (username, email.lower(), user_id))
+    return cursor.rowcount == 1
 
 
 # What's needed to reset a password with a recovery code, found by email
@@ -796,10 +841,41 @@ def add_audit(db_connection: sqlite3.Connection, action: str, actor_user_id: str
         VALUES (datetime('now'), ?, ?, ?, ?, ?)""", (actor_user_id, action, target_user_id, ip, detail))
     db_connection.commit()
 
-# The latest activity, newest first, with the usernames of who did it and who it was done to
-def list_audit(db_connection: sqlite3.Connection, limit: int = 200) -> list[sqlite3.Row]:
+# Activity filters → a fixed WHERE clause (never built from user input)
+SIGNIN_ACTIONS = ("login_success", "login_failed", "login_locked", "login_disabled")
+_AUDIT_FILTERS = {
+    "important": ("WHERE audit_log.action != 'login_success'", ()),     # everything except normal sign-ins
+    "signins": ("WHERE audit_log.action IN (?, ?, ?, ?)", SIGNIN_ACTIONS),
+    "all": ("", ()),
+}
+
+
+def _audit_filter(category: str) -> tuple[str, tuple]:
+    # Unknown categories fall back to "important"
+    return _AUDIT_FILTERS.get(category, _AUDIT_FILTERS["important"])
+
+
+# How many activity entries match a filter
+def count_audit(db_connection: sqlite3.Connection, category: str = "important") -> int:
+    where, params = _audit_filter(category)
+    return db_connection.execute(f"SELECT COUNT(*) FROM audit_log {where}", params).fetchone()[0]
+
+
+# Delete activity entries older than this many days (saves itself). Returns how many.
+def delete_old_audit(db_connection: sqlite3.Connection, days: int) -> int:
+    cursor = db_connection.execute("DELETE FROM audit_log WHERE at < datetime('now', ?)",
+                                   (f"-{int(days)} days",))
+    db_connection.commit()
+    return cursor.rowcount
+
+
+# One page of activity, newest first, with the usernames of who did it and who it was done to
+def list_audit(db_connection: sqlite3.Connection, category: str = "important",
+               limit: int = 20, offset: int = 0) -> list[sqlite3.Row]:
     limit = max(1, min(int(limit), 1000))
-    return db_connection.execute("""
+    offset = max(0, int(offset))
+    where, params = _audit_filter(category)
+    return db_connection.execute(f"""
         SELECT audit_log.audit_id,
                audit_log.at,
                audit_log.action,
@@ -812,8 +888,9 @@ def list_audit(db_connection: sqlite3.Connection, limit: int = 200) -> list[sqli
         FROM audit_log
         LEFT JOIN users AS actor ON actor.user_id = audit_log.actor_user_id
         LEFT JOIN users AS target ON target.user_id = audit_log.target_user_id
+        {where}
         ORDER BY audit_log.at DESC, audit_log.audit_id DESC
-        LIMIT ?""", (limit,)).fetchall()
+        LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
 
 
 # ======================================
@@ -822,24 +899,47 @@ def list_audit(db_connection: sqlite3.Connection, limit: int = 200) -> list[sqli
 # Account information only. Nothing here selects password hashes, salts, keys, nonces,
 # wrapped keys, or recovery data.
 
-# Every account, for the admin's Users table, oldest first
-def list_users_for_admin(db_connection: sqlite3.Connection) -> list[sqlite3.Row]:
-    return db_connection.execute("""
+def _user_search(search: str) -> tuple[str, tuple]:
+    # Username OR email contains the text, any case. %, _ and \ are escaped so they match literally.
+    search = (search or "").strip()[:100]
+    if not search:
+        return "", ()
+    escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    return "WHERE users.username LIKE ? ESCAPE '\\' OR users.email LIKE ? ESCAPE '\\'", (pattern, pattern)
+
+
+# How many accounts match a search, for the admin's paging
+def count_users_for_admin(db_connection: sqlite3.Connection, search: str = "") -> int:
+    where, params = _user_search(search)
+    return db_connection.execute(f"SELECT COUNT(*) FROM users {where}", params).fetchone()[0]
+
+
+# One page of accounts for the admin's Users table, sorted by username
+def list_users_for_admin(db_connection: sqlite3.Connection, search: str = "",
+                         limit: int = 10, offset: int = 0) -> list[sqlite3.Row]:
+    limit = max(1, min(int(limit), 1000))
+    offset = max(0, int(offset))
+    where, params = _user_search(search)
+    return db_connection.execute(f"""
         SELECT users.user_id,
                users.username,
                users.email,
                users.role,
+               users.auth_source,
                users.created_at,
                users.last_login_at,
                users.disabled_at,
                (SELECT COUNT(*) FROM vaults WHERE vaults.owner_id = users.user_id) AS vaults_owned
         FROM users
-        ORDER BY users.created_at, users.rowid""").fetchall()
+        {where}
+        ORDER BY users.username COLLATE NOCASE, users.rowid
+        LIMIT ? OFFSET ?""", (*params, limit, offset)).fetchall()
 
 # One account's status (role, disabled), for permission checks
 def get_user_account(db_connection: sqlite3.Connection, user_id: str) -> sqlite3.Row | None:
     return db_connection.execute("""
-        SELECT user_id, username, role, disabled_at
+        SELECT user_id, username, role, disabled_at, auth_source, ad_guid
         FROM users
         WHERE user_id = ?""", (user_id,)).fetchone()
 

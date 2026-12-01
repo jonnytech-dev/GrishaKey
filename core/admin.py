@@ -10,8 +10,23 @@ from core.models import Session
 ROLES = ("admin", "user")
 
 # Fields an admin may see for each account. Never hashes, salts, keys, nonces, or recovery data.
-ACCOUNT_FIELDS = ("user_id", "username", "email", "role", "created_at",
+ACCOUNT_FIELDS = ("user_id", "username", "email", "role", "auth_source", "created_at",
                   "last_login_at", "disabled_at", "vaults_owned")
+
+# Page sizes the admin page offers (anything else falls back to the first)
+USER_PAGE_SIZES = (10, 25, 50)
+ACTIVITY_PAGE_SIZES = (20, 50, 100, 200)
+ACTIVITY_CATEGORIES = ("important", "signins", "all")
+
+
+def _paging(page, per_page, allowed: tuple[int, ...]) -> tuple[int, int]:
+    # (limit, offset) from a page number (at least 1) and an allowed page size
+    per_page = per_page if per_page in allowed else allowed[0]
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
+    return per_page, (page - 1) * per_page
 
 
 def _now() -> str:
@@ -70,10 +85,14 @@ def bootstrap_admin(db_connection: sqlite3.Connection) -> str | None:
 
 # ---------- Accounts ----------
 
-def list_users(db_connection: sqlite3.Connection, session: Session) -> list[dict]:
-    # Account information only (see ACCOUNT_FIELDS)
+def list_users(db_connection: sqlite3.Connection, session: Session, search: str = "",
+               page: int = 1, per_page: int = 10) -> tuple[list[dict], int]:
+    # Account information only (see ACCOUNT_FIELDS), one page at a time.
+    # Returns (rows on this page, how many accounts match the search in total).
     _require_admin(db_connection, session)
-    rows = storage.list_users_for_admin(db_connection)
+    limit, offset = _paging(page, per_page, USER_PAGE_SIZES)
+    rows = storage.list_users_for_admin(db_connection, search, limit, offset)
+    total = storage.count_users_for_admin(db_connection, search)
     users = []
     for row in rows:
         user = {field: row[field] for field in ACCOUNT_FIELDS}
@@ -81,7 +100,7 @@ def list_users(db_connection: sqlite3.Connection, session: Session) -> list[dict
         if user["role"] not in ROLES:
             user["role"] = "user"
         users.append(user)
-    return users
+    return users, total
 
 
 def disable_user(db_connection: sqlite3.Connection, session: Session, user_id: str) -> None:
@@ -153,7 +172,14 @@ def set_registration_open(db_connection: sqlite3.Connection, session: Session, i
 
 # ---------- Activity ----------
 
-def list_activity(db_connection: sqlite3.Connection, session: Session, limit: int = 200) -> list[dict]:
-    # The latest audit entries, newest first (account events only, never secrets)
+def list_activity(db_connection: sqlite3.Connection, session: Session, category: str = "important",
+                  page: int = 1, per_page: int = 20) -> tuple[list[dict], int]:
+    # The latest audit entries, newest first (account events only, never secrets), one page at a time.
+    # category: "important" (all but normal sign-ins), "signins", or "all".
+    # Returns (rows on this page, how many entries match the filter in total).
     _require_admin(db_connection, session)
-    return [dict(row) for row in storage.list_audit(db_connection, limit)]
+    if category not in ACTIVITY_CATEGORIES:
+        category = "important"
+    limit, offset = _paging(page, per_page, ACTIVITY_PAGE_SIZES)
+    rows = [dict(row) for row in storage.list_audit(db_connection, category, limit, offset)]
+    return rows, storage.count_audit(db_connection, category)

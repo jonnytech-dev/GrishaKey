@@ -441,6 +441,22 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 The app listens on `127.0.0.1:9500`. `GRISHAKEY_HOST` and `GRISHAKEY_PORT` (set in the `Dockerfile`) aren't read by `main.py` yet.
 
+### Make someone an admin
+
+The first account on a new install becomes the admin. To make another existing account an admin, run this from the project folder:
+
+```bash
+python manage.py make-admin you@example.com
+```
+
+With Docker:
+
+```bash
+docker compose exec grishakey python manage.py make-admin you@example.com
+```
+
+It only changes the account's role (never passwords or vault data) and adds a "via terminal" entry to the Activity log. They'll see the Admin page the next time they sign in.
+
 ---
 
 ## API

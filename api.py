@@ -6,11 +6,13 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from core import auth, generator, match, sessions, sharing, storage, vault
+from core import ad, auth, generator, match, sessions, sharing, storage, vault
 
 
 router = APIRouter(prefix="/api/v1")
 _db_path: Path | None = None
+_ad_config: ad.ADConfig | None = None     # None = local accounts only
+_ad_display_name = "Organization"         # shown on the extension's sign-in choice (AD only)
 
 # Word list for passphrases, loaded once (empty if the file is missing), same file as the app
 _wordlist = generator.load_wordlist(Path(__file__).resolve().parent / "core" / "wordlists" / "eff_large_wordlist.txt")
@@ -18,10 +20,12 @@ _wordlist = generator.load_wordlist(Path(__file__).resolve().parent / "core" / "
 PASSPHRASE_SEPARATORS = ("-", " ", ".", "_")
 
 
-def setup(db_path: Path) -> None:
-    # main.py (and tests) tell the API where the database is
-    global _db_path
+def setup(db_path: Path, ad_config: ad.ADConfig | None = None, ad_display_name: str = "Organization") -> None:
+    # main.py (and tests) tell the API where the database is, and the AD settings if AD is on
+    global _db_path, _ad_config, _ad_display_name
     _db_path = db_path
+    _ad_config = ad_config
+    _ad_display_name = ad_display_name
 
 
 @contextmanager
@@ -52,6 +56,16 @@ def current_session(authorization: str | None = Header(default=None)):
 class LoginBody(BaseModel):
     email: str = Field(max_length=320)
     password: str = Field(max_length=256)
+    # Domain accounts only: "email" holds the domain username and "password" the master password
+    domain_password: str | None = Field(default=None, max_length=256)
+
+
+@router.get("/auth-info")
+def auth_info():
+    # Unauthenticated: tells the extension whether to show the Domain / Local switch
+    if _ad_config is None:
+        return {"ad_enabled": False}
+    return {"ad_enabled": True, "ad_display_name": _ad_display_name}
 
 
 @router.post("/login")
@@ -60,11 +74,22 @@ def login(body: LoginBody, request: Request):
     ip_address = request.client.host if request.client else None
     with _db() as db_connection:
         try:
-            session = auth.login(db_connection, body.email, body.password, ip_address, via="extension")
+            if body.domain_password is not None:
+                if _ad_config is None:
+                    raise auth.InvalidCredentialsError("Incorrect username or password")
+                session = auth.ad_login(db_connection, body.email, body.domain_password, body.password,
+                                        ip_address, _ad_config, via="extension")
+            else:
+                session = auth.login(db_connection, body.email, body.password, ip_address, via="extension")
         except auth.InvalidCredentialsError:
             raise HTTPException(status_code=401, detail="Incorrect email or password")
         except auth.AccountDisabledError:
             raise HTTPException(status_code=403, detail=auth.DISABLED_MESSAGE)
+        except ad.ADError:
+            raise HTTPException(status_code=503, detail="Can't reach the domain right now.")
+        except auth.ADSetupRequired:
+            # The vault is set up on the website, where the recovery code can be shown
+            raise HTTPException(status_code=409, detail="Sign in on the website first to set up your vault.")
         except auth.AccountLockedError:
             raise HTTPException(
                 status_code=429,
@@ -74,17 +99,94 @@ def login(body: LoginBody, request: Request):
     return {"token": sessions.create(session), "expires_in": sessions.TIMEOUT_SECONDS}
 
 
+class ADVerifyBody(BaseModel):
+    username: str = Field(max_length=320)
+    domain_password: str = Field(max_length=256)
+
+
+class ADUnlockBody(BaseModel):
+    proof: str = Field(max_length=200)
+    master_password: str = Field(max_length=256)
+
+
+class ADForgetBody(BaseModel):
+    proof: str = Field(max_length=200)
+
+
+def _locked_error() -> HTTPException:
+    return HTTPException(status_code=429, detail="Too many sign-in attempts. Wait 15 minutes and try again.",
+                         headers={"Retry-After": "900"})
+
+
+@router.post("/ad/verify")
+def ad_verify(body: ADVerifyBody, request: Request):
+    # Domain sign-in, step 1: AD checks the username and domain password.
+    # Returns a proof token (no password in it) that step 2 sends with the master password.
+    # The extension keeps it in memory-only session storage, so it's gone when the browser closes.
+    if _ad_config is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    ip_address = request.client.host if request.client else None
+    with _db() as db_connection:
+        try:
+            proof = auth.ad_verify(db_connection, body.username, body.domain_password, ip_address, _ad_config,
+                                   via="extension")
+        except auth.InvalidCredentialsError:
+            raise HTTPException(status_code=401, detail="Incorrect username or password")
+        except auth.AccountDisabledError:
+            raise HTTPException(status_code=403, detail=auth.DISABLED_MESSAGE)
+        except ad.ADError:
+            raise HTTPException(status_code=503, detail=f"Can't reach {_ad_display_name} right now.")
+        except auth.ADSetupRequired:
+            # The vault is set up on the website, where the recovery code can be shown
+            raise HTTPException(status_code=409, detail="Sign in on the website first to set up your vault.")
+        except auth.AccountLockedError:
+            raise _locked_error()
+    return {"proof": sessions.create_ad_proof(proof), "username": proof.username}
+
+
+@router.post("/ad/unlock")
+def ad_unlock(body: ADUnlockBody, request: Request):
+    # Domain sign-in, step 2: the master password unlocks the vault.
+    # 412 = the proof is unknown, expired, or AD no longer allows this person in: go back to step 1.
+    if _ad_config is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    proof = sessions.get_ad_proof(body.proof)
+    if proof is None:
+        raise HTTPException(status_code=412, detail=f"Sign in with your {_ad_display_name} account again.")
+    ip_address = request.client.host if request.client else None
+    with _db() as db_connection:
+        try:
+            # Remembered for up to the session lifetime; AD is asked again every time (service account only)
+            session = auth.ad_unlock(db_connection, proof, body.master_password, ip_address, _ad_config,
+                                     via="extension", max_age_seconds=sessions.MAX_LIFETIME_SECONDS,
+                                     recheck_ad=True)
+        except auth.ADProofExpired:
+            sessions.destroy_ad_proof(body.proof)
+            raise HTTPException(status_code=412, detail=f"Sign in with your {_ad_display_name} account again.")
+        except auth.InvalidCredentialsError:
+            raise HTTPException(status_code=401, detail="Incorrect master password")
+        except auth.AccountDisabledError:
+            sessions.destroy_ad_proof(body.proof)
+            raise HTTPException(status_code=403, detail=auth.DISABLED_MESSAGE)
+        except ad.ADError:
+            raise HTTPException(status_code=503, detail=f"Can't reach {_ad_display_name} right now.")
+        except auth.AccountLockedError:
+            raise _locked_error()
+    return {"token": sessions.create(session), "expires_in": sessions.TIMEOUT_SECONDS}
+
+
+@router.post("/ad/forget")
+def ad_forget(body: ADForgetBody):
+    # "Use a different account" or Sign out: the remembered domain step ends now
+    sessions.destroy_ad_proof(body.proof)
+    return {"ok": True}
+
+
 @router.post("/logout")
-def logout(request: Request, authorization: str | None = Header(default=None)):
+def logout(authorization: str | None = Header(default=None)):
     token = _token(authorization)
     if token:
-        # Look up who it was first, for the activity log
-        session = sessions.get(token)
         sessions.destroy(token)
-        if session is not None:
-            ip_address = request.client.host if request.client else None
-            with _db() as db_connection:
-                auth.record_logout(db_connection, session.user_id, ip_address, via="extension")
     return {"ok": True}
 
 

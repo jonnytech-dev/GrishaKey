@@ -374,3 +374,15 @@ class Test_Search:
         assert client.get("/api/v1/logins/search", params={"q": "git"}).status_code == 401
         token = sign_in(client).json()["token"]
         assert client.get("/api/v1/logins/search", params={"q": ""}, headers=bearer(token)).status_code == 422
+
+
+class Test_Auth_Info:
+    def test_ad_off_by_default(self, setup):
+        client, _ = setup
+        assert client.get("/api/v1/auth-info").json() == {"ad_enabled": False}
+
+    def test_domain_password_with_ad_off_is_refused(self, setup):
+        client, _ = setup
+        response = client.post("/api/v1/login", json={"email": "jon@gmail.com", "password": PASSWORD,
+                                                      "domain_password": PASSWORD})
+        assert response.status_code == 401
