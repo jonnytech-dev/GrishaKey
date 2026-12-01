@@ -441,6 +441,24 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 The app listens on `127.0.0.1:9500`. `GRISHAKEY_HOST` and `GRISHAKEY_PORT` (set in the `Dockerfile`) aren't read by `main.py` yet.
 
+### Active Directory sign-in (optional)
+
+With `AD_ENABLED=true`, domain users sign in with their domain username and password (AD decides who gets in), then unlock their vault with their own master password. LDAPS (port 636) only.
+
+| Variable | Required | Default | What it does |
+|---|---|---|---|
+| `AD_ENABLED` | | `false` | Turn on Active Directory sign-in. Local accounts keep working |
+| `AD_SERVER` | ✅ with AD | | The domain controller's host name, e.g. `dc01.example.local` |
+| `AD_BASE_DN` | ✅ with AD | | Where to search for users, e.g. `DC=example,DC=local` |
+| `AD_BIND_USER` | ✅ with AD | | Read-only service account, used only to search |
+| `AD_BIND_PASSWORD` | ✅ with AD | | The service account's password |
+| `AD_CA_CERT` | ✅ with AD | | The CA certificate that signed the domain controller's LDAPS certificate |
+| `AD_USER_OU` | see below | | Only users inside these OUs can sign in. Full OU addresses, separated by semicolons (`;`), because OU addresses contain commas. Sub-OUs are included |
+| `AD_REQUIRED_GROUP` | see below | | Only members of this group can sign in (nested groups count). Optional when `AD_USER_OU` is set |
+| `AD_DISPLAY_NAME` | | `Organization` | The name people know your organization by, shown on the sign-in choice |
+
+Set `AD_USER_OU`, `AD_REQUIRED_GROUP`, or both, so not everyone in the domain can sign in. The app won't start with neither. If both are set, a user must be inside one of the OUs **and** in the group.
+
 ### Make someone an admin
 
 The first account on a new install becomes the admin. To make another existing account an admin, run this from the project folder:

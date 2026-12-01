@@ -4,6 +4,7 @@
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ldap3 import BASE, SUBTREE, Connection, Server, Tls
 from ldap3.core.exceptions import LDAPBindError, LDAPException
@@ -22,7 +23,44 @@ class ADConfig:
     bind_user: str              # read-only service account, used only to search
     bind_password: str = field(repr=False)
     ca_cert: str = ""           # the CA certificate that signed the DC's LDAPS certificate
-    required_group: str = ""    # only members of this group (nested groups count) may sign in
+    required_group: str | None = None   # only members of this group (nested groups count) may sign in; None = no group check
+    # Only users inside these OUs (sub-OUs included) may sign in; empty = anyone under base_dn
+    user_ous: list[str] = field(default_factory=list)
+
+
+NO_SCOPE_MESSAGE = "Set AD_USER_OU, AD_REQUIRED_GROUP, or both, so not everyone in the domain can sign in."
+
+
+def parse_user_ous(text: str | None) -> list[str]:
+    # AD_USER_OU: full OU addresses separated by semicolons (the addresses themselves contain commas)
+    return [part.strip() for part in (text or "").split(";") if part.strip()]
+
+
+def config_from_settings(settings: dict[str, str]) -> ADConfig:
+    # Builds the ADConfig from the AD_* settings (main.py passes them in; core/ never reads the environment).
+    # Raises ValueError with a clear message if something required is missing.
+    values = {name: (settings.get(name) or "").strip() for name in (
+        "AD_SERVER", "AD_BASE_DN", "AD_BIND_USER", "AD_BIND_PASSWORD", "AD_CA_CERT", "AD_REQUIRED_GROUP")}
+    missing = [name for name in ("AD_SERVER", "AD_BASE_DN", "AD_BIND_USER", "AD_BIND_PASSWORD", "AD_CA_CERT")
+               if not values[name]]
+    if missing:
+        raise ValueError("AD_ENABLED=true, but these settings are missing: " + ", ".join(missing))
+    user_ous = parse_user_ous(settings.get("AD_USER_OU"))
+    # At least one of them, so not everyone in the domain can sign in
+    if not user_ous and not values["AD_REQUIRED_GROUP"]:
+        raise ValueError(NO_SCOPE_MESSAGE)
+    if not Path(values["AD_CA_CERT"]).is_file():
+        raise ValueError(f"AD_CA_CERT file not found: {values['AD_CA_CERT']}\n"
+                         "It must be the CA certificate that signed the domain controller's LDAPS certificate.")
+    return ADConfig(
+        server=values["AD_SERVER"],
+        base_dn=values["AD_BASE_DN"],
+        bind_user=values["AD_BIND_USER"],
+        bind_password=values["AD_BIND_PASSWORD"],
+        ca_cert=values["AD_CA_CERT"],
+        required_group=values["AD_REQUIRED_GROUP"] or None,
+        user_ous=user_ous,
+    )
 
 
 @dataclass
@@ -51,6 +89,20 @@ def _in_group(connection: Connection, config: ADConfig, user_dn: str) -> bool:
     group = escape_filter_chars(config.required_group)
     connection.search(user_dn, f"(memberOf:{IN_CHAIN}:={group})", BASE, attributes=[])
     return any(item.get("type") == "searchResEntry" for item in connection.response or [])
+
+
+def _find_one(connection: Connection, config: ADConfig, search_filter: str) -> dict | None:
+    # Searches each allowed OU in order (or base_dn when no OUs are set), SUBTREE, so sub-OUs count.
+    # AD decides what's inside an OU; DNs are never compared by hand. The first OU with exactly one
+    # match wins; nothing (or more than one) everywhere → None.
+    for search_base in config.user_ous or [config.base_dn]:
+        connection.search(search_base, search_filter, SUBTREE,
+                          attributes=["objectGUID", "sAMAccountName", "userPrincipalName", "mail",
+                                      "displayName", "userAccountControl"])
+        entries = _entries(connection)
+        if len(entries) == 1:
+            return entries[0]
+    return None
 
 
 def _entries(connection: Connection) -> list[dict]:
@@ -111,15 +163,11 @@ def authenticate(config: ADConfig, login: str, password: str, server: Server | N
         x = escape_filter_chars(login)
         search_filter = f"(&(objectClass=user)(|(sAMAccountName={x})(userPrincipalName={x})(mail={x})))"
         try:
-            service.search(config.base_dn, search_filter, SUBTREE,
-                           attributes=["objectGUID", "sAMAccountName", "userPrincipalName", "mail",
-                                       "displayName", "userAccountControl"])
+            entry = _find_one(service, config, search_filter)
         except LDAPException as e:
             raise ADError("The domain search failed.") from e
-        entries = _entries(service)
-        if len(entries) != 1:
+        if entry is None:
             return None
-        entry = entries[0]
         attributes = entry.get("attributes", {})
         user_dn = entry["dn"]
 
@@ -131,9 +179,9 @@ def authenticate(config: ADConfig, login: str, password: str, server: Server | N
         if account_control & ACCOUNT_DISABLE:
             return None
 
-        # 6. Not in the required group (also before the password)
+        # 6. Not in the required group (also before the password). No group set → skipped.
         try:
-            if not group_check(service, config, user_dn):
+            if config.required_group and not group_check(service, config, user_dn):
                 return None
         except LDAPException as e:
             raise ADError("The domain group check failed.") from e
@@ -185,17 +233,14 @@ def check_account(config: ADConfig, guid: str, server: Server | None = None, *,
                                  raise_exceptions=False, **strategy)
             if not service.bind():
                 raise ADError("The service account couldn't sign in to the domain.")
-            # The GUID is escaped byte by byte, so nothing from it can change the filter
-            service.search(config.base_dn, f"(&(objectClass=user)(objectGUID={escape_bytes(guid_bytes)}))",
-                           SUBTREE, attributes=["objectGUID", "sAMAccountName", "userPrincipalName", "mail",
-                                                "displayName", "userAccountControl"])
+            # The GUID is escaped byte by byte, so nothing from it can change the filter.
+            # Same OUs as sign-in, so moving someone out of the OU ends a remembered sign-in too.
+            entry = _find_one(service, config, f"(&(objectClass=user)(objectGUID={escape_bytes(guid_bytes)}))")
         except LDAPException as e:
             raise ADError("Can't reach the domain.") from e
 
-        entries = _entries(service)
-        if len(entries) != 1:
+        if entry is None:
             return None
-        entry = entries[0]
         try:
             account_control = int(_first(entry.get("attributes", {}), "userAccountControl") or 0)
         except ValueError:
@@ -203,7 +248,7 @@ def check_account(config: ADConfig, guid: str, server: Server | None = None, *,
         if account_control & ACCOUNT_DISABLE:
             return None
         try:
-            if not group_check(service, config, entry["dn"]):
+            if config.required_group and not group_check(service, config, entry["dn"]):
                 return None
         except LDAPException as e:
             raise ADError("The domain group check failed.") from e

@@ -19,6 +19,9 @@ MARIA_PW = "Domain-Pass-1!"
 MARIA_NEW_PW = "Domain-Pass-2!"
 LOCAL_PW = "c0rrect1horseb@ttery"
 MARIA_GUID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+USERS_OU = "OU=Users,DC=ex,DC=local"
+STAFF_OU = "OU=Staff,OU=Users,DC=ex,DC=local"
+OTHER_OU = "OU=Other,DC=ex,DC=local"
 
 
 def make_server():
@@ -44,6 +47,17 @@ def make_server():
     person("CN=Bob,OU=People,DC=ex,DC=local", "bob", "Bob-Pass-1!", member=False, mail="bob@ex.com")
     person("CN=Dina,OU=People,DC=ex,DC=local", "dina", "Dina-Pass-1!", uac=512 | 0x2, mail="dina@ex.com")
     person("CN=No Mail,OU=People,DC=ex,DC=local", "nomail", "NoMail-Pass-1!")
+
+    # OUs for the AD_USER_OU tests: OU=Users with a sub-OU OU=Staff, and a different OU=Other
+    for ou in (USERS_OU, STAFF_OU, OTHER_OU):
+        seed.strategy.add_entry(ou, {"objectClass": ["top", "organizationalUnit"], "ou": ou.split(",")[0][3:]})
+    # Fixed GUID with every byte under 0x80: the fake server mishandles higher bytes in a GUID search
+    person(f"CN=Olga,{USERS_OU}", "olga", "Olga-Pass-1!", member=False, mail="olga@ex.com",
+           guid=uuid.UUID("11223344-5566-7711-2233-445566771122"))                         # OU only
+    person(f"CN=Uma,{USERS_OU}", "uma", "Uma-Pass-1!", mail="uma@ex.com")                       # OU and group
+    person(f"CN=Sam,{STAFF_OU}", "sam", "Sam-Pass-1!", member=False, mail="sam@ex.com")         # sub-OU
+    person(f"CN=Otto,{OTHER_OU}", "otto", "Otto-Pass-1!", mail="otto@ex.com")                   # other OU
+    person(f"CN=Dora,{USERS_OU}", "dora", "Dora-Pass-1!", uac=512 | 0x2, mail="dora@ex.com")    # disabled
     return server
 
 
@@ -54,9 +68,9 @@ def fake_group_check(connection, config, user_dn):
     return any(item.get("type") == "searchResEntry" for item in connection.response or [])
 
 
-def config(bind_password=SVC_PW):
+def config(bind_password=SVC_PW, required_group=GROUP, user_ous=None):
     return ad.ADConfig(server="fake", base_dn=BASE_DN, bind_user=SVC_DN, bind_password=bind_password,
-                       ca_cert="", required_group=GROUP)
+                       ca_cert="", required_group=required_group, user_ous=user_ous or [])
 
 
 def check(server, login, password, cfg=None):
@@ -180,6 +194,93 @@ class Test_Authenticate:
 
 
 
+
+
+# ========== Who may sign in: AD_USER_OU and/or AD_REQUIRED_GROUP ==========
+
+class Test_User_OU:
+    def test_ou_only(self, server):
+        cfg = config(required_group=None, user_ous=[USERS_OU])
+        assert check(server, "olga", "Olga-Pass-1!", cfg).username == "olga"     # in the OU, no group
+        assert check(server, "sam", "Sam-Pass-1!", cfg).username == "sam"        # in a sub-OU
+        assert check(server, "otto", "Otto-Pass-1!", cfg) is None                # a different OU
+        assert check(server, "maria", MARIA_PW, cfg) is None                     # not in the OU
+
+    def test_group_only_works_as_before(self, server):
+        cfg = config(required_group=GROUP, user_ous=[])
+        assert check(server, "maria", MARIA_PW, cfg) is not None
+        assert check(server, "otto", "Otto-Pass-1!", cfg) is not None
+        assert check(server, "olga", "Olga-Pass-1!", cfg) is None                # not in the group
+        assert check(server, "bob", "Bob-Pass-1!", cfg) is None
+
+    def test_both_must_match(self, server):
+        cfg = config(required_group=GROUP, user_ous=[USERS_OU])
+        assert check(server, "olga", "Olga-Pass-1!", cfg) is None                # in the OU, not the group
+        assert check(server, "otto", "Otto-Pass-1!", cfg) is None                # in the group, not the OU
+        assert check(server, "uma", "Uma-Pass-1!", cfg).username == "uma"        # in both
+
+    def test_several_ous(self, server):
+        cfg = config(required_group=None, user_ous=ad.parse_user_ous(f" {OTHER_OU} ; ; {STAFF_OU};"))
+        assert cfg.user_ous == [OTHER_OU, STAFF_OU]
+        assert check(server, "otto", "Otto-Pass-1!", cfg) is not None
+        assert check(server, "sam", "Sam-Pass-1!", cfg) is not None
+        assert check(server, "olga", "Olga-Pass-1!", cfg) is None                # OU=Users itself isn't listed
+
+    def test_overlapping_ous_still_find_one_user(self, server):
+        cfg = config(required_group=None, user_ous=[USERS_OU, STAFF_OU])
+        assert check(server, "sam", "Sam-Pass-1!", cfg).username == "sam"
+
+    def test_disabled_user_inside_the_ou_is_refused(self, server):
+        cfg = config(required_group=None, user_ous=[USERS_OU])
+        assert check(server, "dora", "Dora-Pass-1!", cfg) is None
+
+    def test_wrong_password_inside_the_ou_is_refused(self, server):
+        cfg = config(required_group=None, user_ous=[USERS_OU])
+        assert check(server, "olga", "wrong", cfg) is None
+
+    def test_moved_out_of_the_ou_ends_a_remembered_sign_in(self, server):
+        cfg = config(required_group=None, user_ous=[USERS_OU])
+        olga = check(server, "olga", "Olga-Pass-1!", cfg)
+        assert ad.check_account(cfg, olga.guid, server, client_strategy=MOCK_SYNC,
+                                group_check=fake_group_check) is not None
+        conn = Connection(server, user=SVC_DN, password=SVC_PW, client_strategy=MOCK_SYNC)
+        conn.bind()
+        conn.modify_dn(f"CN=Olga,{USERS_OU}", "CN=Olga", new_superior=OTHER_OU)
+        assert check(server, "olga", "Olga-Pass-1!", cfg) is None
+        assert ad.check_account(cfg, olga.guid, server, client_strategy=MOCK_SYNC,
+                                group_check=fake_group_check) is None
+
+
+class Test_Config_From_Settings:
+    def settings(self, tmp_path, **extra):
+        ca = tmp_path / "ca.cer"
+        ca.write_text("dummy")
+        values = {"AD_SERVER": "dc01.ex.local", "AD_BASE_DN": BASE_DN, "AD_BIND_USER": "svc@ex.local",
+                  "AD_BIND_PASSWORD": SVC_PW, "AD_CA_CERT": str(ca), "AD_REQUIRED_GROUP": "", "AD_USER_OU": ""}
+        values.update(extra)
+        return values
+
+    def test_neither_ou_nor_group_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="Set AD_USER_OU, AD_REQUIRED_GROUP, or both"):
+            ad.config_from_settings(self.settings(tmp_path))
+        with pytest.raises(ValueError, match="Set AD_USER_OU"):
+            ad.config_from_settings(self.settings(tmp_path, AD_USER_OU=" ; ;", AD_REQUIRED_GROUP="  "))
+
+    def test_ou_only(self, tmp_path):
+        cfg = ad.config_from_settings(self.settings(tmp_path, AD_USER_OU=f"{USERS_OU}; {OTHER_OU} "))
+        assert cfg.user_ous == [USERS_OU, OTHER_OU] and cfg.required_group is None
+
+    def test_group_only(self, tmp_path):
+        cfg = ad.config_from_settings(self.settings(tmp_path, AD_REQUIRED_GROUP=GROUP))
+        assert cfg.user_ous == [] and cfg.required_group == GROUP
+
+    def test_missing_settings_and_ca_file(self, tmp_path):
+        with pytest.raises(ValueError, match="AD_SERVER"):
+            ad.config_from_settings(self.settings(tmp_path, AD_SERVER="", AD_USER_OU=USERS_OU))
+        with pytest.raises(ValueError, match="AD_CA_CERT file not found"):
+            ad.config_from_settings(self.settings(tmp_path, AD_CA_CERT=str(tmp_path / "nope.cer"),
+                                                  AD_USER_OU=USERS_OU))
+        assert SVC_PW not in repr(ad.config_from_settings(self.settings(tmp_path, AD_USER_OU=USERS_OU)))
 
 
 # ========== core/auth.py with AD ==========

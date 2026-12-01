@@ -106,23 +106,17 @@ AUDIT_RETENTION_DAYS = env_int("AUDIT_RETENTION_DAYS", 90, minimum=7, maximum=36
 AD_ENABLED = os.environ.get("AD_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 AD_CONFIG = None
 if AD_ENABLED:
-    _ad_settings = {name: os.environ.get(name, "").strip() for name in (
-        "AD_SERVER", "AD_BASE_DN", "AD_BIND_USER", "AD_BIND_PASSWORD", "AD_CA_CERT", "AD_REQUIRED_GROUP")}
-    _missing = [name for name, value in _ad_settings.items() if not value]
-    if _missing:
-        raise RuntimeError("AD_ENABLED=true, but these settings are missing: " + ", ".join(_missing))
-    if not Path(_ad_settings["AD_CA_CERT"]).is_file():
-        raise RuntimeError(f"AD_CA_CERT file not found: {_ad_settings['AD_CA_CERT']}\n"
-                           "It must be the CA certificate that signed the domain controller's LDAPS certificate.")
-    AD_CONFIG = ad.ADConfig(
-        server=_ad_settings["AD_SERVER"],
-        base_dn=_ad_settings["AD_BASE_DN"],
-        bind_user=_ad_settings["AD_BIND_USER"],
-        bind_password=_ad_settings["AD_BIND_PASSWORD"],
-        ca_cert=_ad_settings["AD_CA_CERT"],
-        required_group=_ad_settings["AD_REQUIRED_GROUP"],
-    )
-    del _ad_settings
+    # Who may sign in: AD_USER_OU (semicolon-separated OUs), AD_REQUIRED_GROUP, or both (at least one).
+    # The app refuses to start with a clear message if something is missing.
+    _ad_settings = {name: os.environ.get(name, "") for name in (
+        "AD_SERVER", "AD_BASE_DN", "AD_BIND_USER", "AD_BIND_PASSWORD", "AD_CA_CERT", "AD_REQUIRED_GROUP",
+        "AD_USER_OU")}
+    try:
+        AD_CONFIG = ad.config_from_settings(_ad_settings)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from None
+    finally:
+        del _ad_settings
 
 # Name people know the organization by, shown on the sign-in choice (AD only). Trimmed, 40 characters at most.
 AD_DISPLAY_NAME = os.environ.get("AD_DISPLAY_NAME", "Organization").strip()[:40].strip() or "Organization"
