@@ -14,7 +14,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.formparsers import MultiPartParser
 
 import api
-from core import auth, generator, health, sessions, storage, sharing, transfer, vault
+from core import admin, auth, generator, health, sessions, storage, sharing, transfer, vault
 
 
 # ========== Config ==========
@@ -138,6 +138,10 @@ def setup_database() -> None:
     db_connection = storage.db_connect(DB_PATH)
     try:
         storage.create_tables(db_connection)
+        # Installs made before admins existed: the oldest account becomes the admin
+        promoted = admin.bootstrap_admin(db_connection)
+        if promoted:
+            print(f"{APP_FULL_NAME}: no admin account found. '{promoted}' is now the admin.")
     finally:
         db_connection.close()     # always close, even if create_tables fails
 
@@ -499,6 +503,52 @@ def do_import_rows(session, vault_id: str, rows: list[dict]) -> int:
         db_connection.close()
 
 
+def load_is_admin(session) -> bool:
+    # True only for an active admin (checked in the database, not from the Session)
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return admin.is_active_admin(db_connection, session)
+    finally:
+        db_connection.close()
+
+
+def load_registration_open() -> bool:
+    # Whether /register shows the form (no sign-in needed: it isn't secret)
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return auth.is_registration_open(db_connection)
+    finally:
+        db_connection.close()
+
+
+def load_admin_data(session):
+    # Account info, the sign-up setting, and recent activity. Never vault data.
+    # core/admin.py raises PermissionError for anyone who isn't an active admin.
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return (admin.list_users(db_connection, session),
+                admin.get_registration_open(db_connection, session),
+                admin.list_activity(db_connection, session, 200))
+    finally:
+        db_connection.close()
+
+
+def do_admin_action(session, action: str, *args):
+    # Runs one core/admin.py action ("disable_user", "set_role", ...) with its own connection
+    actions = {
+        "disable_user": admin.disable_user,
+        "enable_user": admin.enable_user,
+        "set_role": admin.set_role,
+        "delete_user": admin.delete_user,
+        "set_registration_open": admin.set_registration_open,
+    }
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        return actions[action](db_connection, session, *args)
+    finally:
+        db_connection.close()
+
+
 # ========== Session helpers ==========
 
 def current_session():
@@ -506,14 +556,36 @@ def current_session():
     token = app.storage.user.get("token")
     if token is None:
         return None
-    return sessions.get(token)
+    session = sessions.get(token)
+    if session is None:
+        return None
+    # Disabling ends every session already (sessions.destroy_user), but check here too:
+    # an account that's disabled or deleted counts as signed out (one small query per page load)
+    db_connection = storage.db_connect(DB_PATH)
+    try:
+        account = storage.get_user_account(db_connection, session.user_id)
+    finally:
+        db_connection.close()
+    if account is None or account["disabled_at"] is not None:
+        sessions.destroy(token)
+        app.storage.user.pop("token", None)
+        return None
+    return session
 
 
 def logout():
     # Drop the Session from memory and forget the token in the browser
     token = app.storage.user.pop("token", None)
     if token:
+        session = sessions.get(token)
         sessions.destroy(token)
+        if session is not None:
+            # Activity log entry (no IP here: this runs from a button, not a request)
+            db_connection = storage.db_connect(DB_PATH)
+            try:
+                auth.record_logout(db_connection, session.user_id, via="web")
+            finally:
+                db_connection.close()
     ui.navigate.to("/login")
 
 
@@ -1152,6 +1224,9 @@ def _app_shell(vaults, on_create_vault, on_search=None, search_placeholder="Sear
     # NiceGUI pads every page by default; remove it so the app fills the window
     ui.query(".nicegui-content").classes("p-0 gap-0")
 
+    # The Admin link is only shown to active admins (core/admin.py still checks every action)
+    is_admin = load_is_admin(current_session())
+
     with ui.row().classes("gk-shell no-wrap items-stretch gap-0"):
 
         # ===== Sidebar (glass) =====
@@ -1247,7 +1322,14 @@ def _app_shell(vaults, on_create_vault, on_search=None, search_placeholder="Sear
                 ui.icon("delete_outline").classes("text-xl")
                 ui.label("Trash")
 
-            settings_classes = "gk-nav-item w-full no-wrap" + (" gk-nav-active" if active == "settings" else "")
+            # Admin: manage accounts (admins only)
+            if is_admin:
+                admin_classes = "gk-nav-item w-full no-wrap" + (" gk-nav-active" if active == "admin" else "")
+                with ui.row().classes(admin_classes).on("click", lambda: ui.navigate.to("/admin")):
+                    ui.icon("o_admin_panel_settings").classes("text-xl")
+                    ui.label("Admin")
+
+            settings_classes ="gk-nav-item w-full no-wrap" + (" gk-nav-active" if active == "settings" else "")
             with ui.row().classes(settings_classes).on("click", lambda: ui.navigate.to("/settings")):
                 ui.icon("settings").classes("text-xl")
                 ui.label("Settings")
@@ -1290,12 +1372,16 @@ def _app_shell(vaults, on_create_vault, on_search=None, search_placeholder="Sear
 
     # ===== Phone-only bottom tab bar =====
     with ui.dialog().props("position=bottom") as more_sheet, ui.card().classes("w-full gap-0 p-4").style("border-radius: 20px 20px 0 0"):
-        for icon, label, action in [
+        more_items = [
             ("add", "Create Vault", lambda: (more_sheet.close(), on_create_vault())),
             ("password", "Password Generator", lambda: ui.navigate.to("/generator")),
             ("settings", "Settings", lambda: ui.navigate.to("/settings")),
             ("help_outline", "Help", lambda: ui.navigate.to("/help")),
-        ]:
+        ]
+        # Admin goes just above Settings, for admins only
+        if is_admin:
+            more_items.insert(2, ("o_admin_panel_settings", "Admin", lambda: ui.navigate.to("/admin")))
+        for icon, label, action in more_items:
             with ui.row().classes("gk-nav-item w-full no-wrap").on("click", action):
                 ui.icon(icon).classes("text-xl")
                 ui.label(label)
@@ -1310,7 +1396,7 @@ def _app_shell(vaults, on_create_vault, on_search=None, search_placeholder="Sear
     ]
     with ui.element("nav").classes("gk-bottom-nav"):
         for key, icon, label, action in tab_items:
-            is_active = key == active or (key == "more" and active in ("generator", "settings", "help"))
+            is_active = key == active or (key == "more" and active in ("generator", "settings", "help", "admin"))
             with ui.element("div").classes("gk-tab" + (" gk-tab-active" if is_active else "")).on("click", action):
                 ui.icon(icon).classes("text-2xl")
                 ui.label(label)
@@ -2143,6 +2229,8 @@ def login_page(request: Request):
             session = await run.io_bound(do_login, email.value, password.value, ip_address)
         except auth.InvalidCredentialsError:
             ui.notify("Incorrect email or password", type="negative")
+        except auth.AccountDisabledError:
+            ui.notify(auth.DISABLED_MESSAGE, type="negative")
         except auth.AccountLockedError:
             ui.notify("Too many attempts. Try again later.", type="negative")
         else:
@@ -2207,6 +2295,9 @@ def recover_page(request: Request):
                                           new_pw.value or "", ip_address)
         except auth.InvalidCredentialsError:
             ui.notify("Incorrect email or recovery code.", type="negative")
+            return
+        except auth.AccountDisabledError:
+            ui.notify(auth.DISABLED_MESSAGE, type="negative")
             return
         except auth.AccountLockedError:
             ui.notify("Too many attempts. Try again later.", type="negative")
@@ -2279,6 +2370,10 @@ def register(request: Request):
         except auth.UserExistsError:
             ui.notify("Username or email already exists.", type="negative")
             return
+        except auth.RegistrationClosedError:
+            # An admin closed sign-ups while this page was open
+            ui.notify(auth.REGISTRATION_CLOSED_MESSAGE, type="negative")
+            return
         except auth.AccountLockedError:
             ui.notify("Too many attempts. Try again later.", type="negative")
             return
@@ -2301,6 +2396,18 @@ def register(request: Request):
             ui.navigate.to("/login")
 
         _open_recovery_code_dialog(code, email.value.strip().lower(), done)
+
+    # Sign-ups closed by an admin: show the message instead of the form
+    if not load_registration_open():
+        with ui.element("div").classes("gk-login-stage"):
+            with ui.column().classes("gk-login-form gap-0"):
+                ui.label("Sign-ups are").classes("text-4xl md:text-5xl font-extrabold tracking-tight text-slate-900")
+                ui.label("closed").classes("text-4xl md:text-5xl font-extrabold tracking-tight gradient-text")
+                ui.label(auth.REGISTRATION_CLOSED_MESSAGE).classes("text-lg text-slate-500 mt-3")
+                with ui.row().classes("w-full justify-center mt-8"):
+                    ui.link("Back to sign in", "/login").classes("text-green-600 font-semibold no-underline")
+            _credit_links("gk-credit-bottom")
+        return
 
     with ui.element("div").classes("gk-auth-flow"):
         with ui.column().classes("gk-auth-form gap-0"):
@@ -2882,6 +2989,208 @@ def generator_page():
         _mobile_credit()
 
     regenerate()
+
+
+# Audit actions in plain words, for the Activity panel
+ACTIVITY_LABELS = {
+    "login_success": "Signed in",
+    "login_failed": "Failed sign-in",
+    "login_locked": "Sign-in blocked (too many tries)",
+    "login_disabled": "Sign-in refused (account disabled)",
+    "logout": "Signed out",
+    "register": "Created an account",
+    "password_changed": "Changed master password",
+    "recovery_used": "Reset password with recovery code",
+    "recovery_failed": "Failed recovery attempt",
+    "user_disabled": "Disabled an account",
+    "user_enabled": "Enabled an account",
+    "role_changed": "Changed a role",
+    "user_deleted": "Deleted an account",
+    "registration_opened": "Opened sign-ups",
+    "registration_closed": "Closed sign-ups",
+    "admin_bootstrap": "Made admin at startup",
+}
+
+
+@ui.page("/admin")
+def admin_page():
+    # Admins only: signed out or not an admin → back to the dashboard (which sends signed-out users to login).
+    # This only hides the page; core/admin.py checks admin rights again on every action.
+    session = current_session()
+    if session is None or not load_is_admin(session):
+        return RedirectResponse("/")
+
+    _apply_theme()
+    _apply_user_theme()
+    show_flash()
+
+    vaults = load_vaults(session)
+    vault_dialog = _create_vault_dialog(session)
+    main_area = _app_shell(vaults, vault_dialog.open, active="admin", show_search=False)
+
+    async def run_action(action: str, *args, success: str):
+        try:
+            await run.io_bound(do_admin_action, session, action, *args)
+        except PermissionError:
+            # No longer an admin (demoted or disabled by someone else)
+            ui.notify("Only admins can do this.", type="negative")
+            ui.navigate.to("/")
+            return
+        except ValueError as e:
+            ui.notify(str(e), type="negative")
+            admin_view.refresh()
+            return
+        ui.notify(success, type="positive")
+        admin_view.refresh()
+
+    def confirm_disable(u):
+        async def do_disable():
+            await run_action("disable_user", u["user_id"], success=f'Disabled "{u["username"]}"')
+
+        _open_confirm_dialog(
+            "Disable account?",
+            f'"{u["username"]}" will be signed out everywhere and can\'t sign in until enabled again.',
+            "Disable",
+            do_disable,
+        )
+
+    def confirm_delete(u):
+        # Deleting can't be undone, so the admin types the account's email to confirm
+        with _dialog() as dialog, ui.card().classes("gk-dialog gap-0"):
+            _dialog_header("delete_forever", "Delete account?",
+                           f'"{u["username"]}" and every vault they alone own will be deleted. '
+                           "This can't be undone.", tone="red")
+
+            _field_label(f'Type {u["email"]} to confirm')
+            typed = ui.input().props("outlined autofocus").classes("gk-input w-full")
+
+            async def submit():
+                if (typed.value or "").strip().lower() != (u["email"] or "").lower():
+                    ui.notify("The email doesn't match.", type="negative")
+                    return
+                dialog.close()
+                await run_action("delete_user", u["user_id"], success=f'Deleted "{u["username"]}"')
+
+            typed.on("keydown.enter", submit)
+            _dialog_footer(dialog, "Delete account", submit, danger=True)
+        dialog.open()
+
+    def user_row(u):
+        is_me = u["user_id"] == session.user_id
+        disabled = u["disabled_at"] is not None
+        created = (u["created_at"] or "")[:10]
+        last_login = f'{u["last_login_at"][:16]} UTC' if u["last_login_at"] else "Never"
+        vault_count = u["vaults_owned"]
+        vaults_text = f"{vault_count} vault" if vault_count == 1 else f"{vault_count} vaults"
+
+        with ui.row().classes("gk-member-row w-full items-center no-wrap gap-3"):
+            ui.label((u["username"][:1] or "?").upper()).classes("gk-avatar-sm shrink-0")
+            with ui.column().classes("gap-0 flex-1 min-w-0"):
+                with ui.row().classes("items-center gap-2 no-wrap min-w-0"):
+                    ui.label(u["username"] + (" (you)" if is_me else "")) \
+                        .classes("font-semibold text-slate-900 truncate")
+                    if u["role"] == "admin":
+                        ui.label("Admin").classes("gk-pill gk-pill-green shrink-0")
+                    else:
+                        ui.label("User").classes("gk-pill shrink-0")
+                ui.label(u["email"]).classes("text-sm text-slate-500 truncate w-full")
+                ui.label(f"Joined {created} · Last sign-in {last_login} · {vaults_text}") \
+                    .classes("text-xs text-slate-400 w-full break-words")
+            if disabled:
+                ui.label("Disabled").classes("gk-pill shrink-0").style("background: #fee2e2; color: #b91c1c")
+            else:
+                ui.label("Active").classes("gk-pill gk-pill-green shrink-0 gk-hide-mobile")
+
+            # Your own row has no menu: you can't disable, demote, or delete yourself
+            if is_me:
+                ui.element("div").classes("shrink-0").style("width: 32px")
+                return
+            with ui.button(icon="more_vert").props("flat round dense color=grey-7").classes("shrink-0"):
+                with ui.menu():
+                    if disabled:
+                        ui.menu_item("Enable", on_click=lambda u=u: run_action(
+                            "enable_user", u["user_id"], success=f'Enabled "{u["username"]}"'))
+                    else:
+                        ui.menu_item("Disable", on_click=lambda u=u: confirm_disable(u))
+                    if u["role"] == "admin":
+                        ui.menu_item("Make regular user", on_click=lambda u=u: run_action(
+                            "set_role", u["user_id"], "user", success=f'"{u["username"]}" is now a regular user'))
+                    else:
+                        ui.menu_item("Make admin", on_click=lambda u=u: run_action(
+                            "set_role", u["user_id"], "admin", success=f'"{u["username"]}" is now an admin'))
+                    ui.menu_item("Delete", on_click=lambda u=u: confirm_delete(u)).classes("text-red-600")
+
+    def activity_row(a):
+        # Who did it and who it was done to, by username (deleted accounts have no name left)
+        def name(user_id, username):
+            return username or "deleted account"
+
+        parts = []
+        if a["actor_user_id"] is not None:
+            parts.append(f'By {name(a["actor_user_id"], a["actor_username"])}')
+        if a["target_user_id"] is not None and a["target_user_id"] != a["actor_user_id"]:
+            parts.append(f'Account: {name(a["target_user_id"], a["target_username"])}')
+        if not parts and a["action"] != "login_failed":
+            parts.append("System")
+        with ui.row().classes("gk-member-row w-full items-start no-wrap gap-3"):
+            with ui.column().classes("gap-0 flex-1 min-w-0"):
+                ui.label(ACTIVITY_LABELS.get(a["action"], a["action"])) \
+                    .classes("font-semibold text-slate-900 break-words")
+                if a["detail"]:
+                    parts.append(a["detail"])
+                ui.label(" · ".join(parts)).classes("text-sm text-slate-500 break-words w-full")
+            with ui.column().classes("gap-0 items-end shrink-0"):
+                ui.label(f'{a["at"][:16]} UTC').classes("text-xs text-slate-500")
+                if a["ip"]:
+                    ui.label(a["ip"]).classes("text-xs text-slate-400 gk-mono")
+
+    @ui.refreshable
+    def admin_view():
+        # Reload each time, since every action changes what's here
+        try:
+            users, registration_open, activity = load_admin_data(session)
+        except PermissionError:
+            ui.navigate.to("/")
+            return
+
+        ui.label("Admin").classes("text-3xl font-extrabold tracking-tight text-slate-900")
+        ui.label("Admins manage accounts. They can't see anyone's vaults or passwords.") \
+            .classes("text-slate-500 mt-1")
+
+        # ===== Users =====
+        with ui.element("div").classes("gk-panel w-full p-6 mt-8"):
+            count = len(users)
+            _dialog_header("o_group", "Users", f"{count} account" if count == 1 else f"{count} accounts")
+            with ui.column().classes("w-full gap-0 mt-5"):
+                for u in users:
+                    user_row(u)
+
+        # ===== Settings =====
+        with ui.element("div").classes("gk-panel w-full p-6 mt-6"):
+            _dialog_header("o_how_to_reg", "Sign-ups", "Choose whether new people can create accounts.")
+
+            async def toggle_registration(e):
+                await run_action("set_registration_open", bool(e.value),
+                                 success="Sign-ups are open" if e.value else "Sign-ups are closed")
+
+            ui.switch("Allow new sign-ups", value=registration_open, on_change=toggle_registration) \
+                .props("color=green-7").classes("mt-4")
+
+        # ===== Activity =====
+        with ui.element("div").classes("gk-panel w-full p-6 mt-6 mb-10"):
+            _dialog_header("o_history", "Activity", "The latest 200 account events, newest first.")
+            if not activity:
+                ui.label("Nothing yet.").classes("text-slate-500 mt-5")
+            else:
+                with ui.column().classes("w-full gap-0 mt-5"):
+                    for a in activity:
+                        activity_row(a)
+
+    with main_area:
+        with ui.column().classes("w-full max-w-3xl gap-0"):
+            admin_view()
+
+        _mobile_credit()
 
 
 @ui.page("/settings")

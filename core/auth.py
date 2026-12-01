@@ -5,6 +5,7 @@ import string
 from dataclasses import dataclass, field
 from core.models import Session
 import os
+from datetime import datetime, timezone
 from core.config import env_int
 from cryptography.exceptions import InvalidTag
 
@@ -38,6 +39,43 @@ class InvalidCredentialsError(Exception):
 class AccountLockedError(Exception):
     pass
 
+# Right password, but an admin disabled the account
+class AccountDisabledError(Exception):
+    pass
+
+# An admin turned sign-ups off
+class RegistrationClosedError(Exception):
+    pass
+
+DISABLED_MESSAGE = "This account is disabled. Contact your administrator."
+REGISTRATION_CLOSED_MESSAGE = "Sign-ups are closed. Ask an administrator for an account."
+
+
+def _now() -> str:
+    # UTC time in the same format SQLite uses, e.g. "2026-11-16 14:03:22"
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _user_id_for_email(db_connection: sqlite3.Connection, email: str) -> str | None:
+    # For audit entries only: which account an email belongs to (None if no account)
+    user = storage.get_user_by_email(db_connection, email)
+    return None if user is None else user["user_id"]
+
+
+def is_registration_open(db_connection: sqlite3.Connection) -> bool:
+    # Sign-ups are open unless an admin turned them off.
+    # With no accounts at all they're always open, so a new install can create its first admin.
+    if storage.count_users(db_connection) == 0:
+        return True
+    return storage.get_setting(db_connection, "registration_open", "true") != "false"
+
+
+def record_logout(db_connection: sqlite3.Connection, user_id: str, ip_address: str | None = None,
+                  via: str = "web") -> None:
+    # Audit entry for signing out (the session itself is ended by the caller)
+    storage.add_audit(db_connection, "logout", actor_user_id=user_id, target_user_id=user_id,
+                      ip=ip_address, detail=f"via {via}")
+
 # ---------- Register & Login ----------
 
 # Password requirement characters
@@ -47,6 +85,10 @@ strong_characters = string.digits + string.punctuation
 # Registration attempts do not get logged for password failures
 def register(db_connection: sqlite3.Connection, username: str, email: str, password: str,
              ip_address: str | None = None) -> str:
+    # An admin can close sign-ups (never on an empty install, so the first admin can register)
+    if not is_registration_open(db_connection):
+        raise RegistrationClosedError(REGISTRATION_CLOSED_MESSAGE)
+
     # Check if user is blocked from making too many requests
     if storage.count_recent_registers_by_ip_address(db_connection, ip_address, 15) >= MAX_FAILED_REGISTER_ATTEMPTS:
         raise AccountLockedError("Too many register attempts")
@@ -84,6 +126,8 @@ def register(db_connection: sqlite3.Connection, username: str, email: str, passw
     # Save the user, their vault, and their vault share together, or none of them
     try:
         with db_connection:
+            # The first account on an install (no admin yet) becomes the admin
+            role = "admin" if storage.count_admins(db_connection, include_disabled=True) == 0 else "user"
             storage.create_user(
                 db_connection,
                 user_id=user_id,
@@ -96,6 +140,7 @@ def register(db_connection: sqlite3.Connection, username: str, email: str, passw
                 public_key=public_key,
                 encrypted_private_key=encrypted_private_key,
                 private_key_nonce=private_key_nonce,
+                role=role,
             )
             storage.create_vault(
                 db_connection,
@@ -113,14 +158,20 @@ def register(db_connection: sqlite3.Connection, username: str, email: str, passw
     except sqlite3.IntegrityError as e:
         raise UserExistsError("Username or Email already exists") from e
 
+    storage.add_audit(db_connection, "register", actor_user_id=user_id, target_user_id=user_id,
+                      ip=ip_address, detail="first account, made admin" if role == "admin" else None)
     return user_id
 
 # A real Argon2 hash of a throwaway value, used to keep timing the same for unknown emails
 _DUMMY_HASH = crypto.hash_password("dummy-password-for-timing")
 
-def login(db_connection: sqlite3.Connection, email: str, password: str, ip_address: str | None = None, ) -> Session:
+def login(db_connection: sqlite3.Connection, email: str, password: str, ip_address: str | None = None,
+          via: str = "web") -> Session:
+    # via is "web" or "extension", only used to label the audit entry
     # Check if user is blocked from making too many request
     if storage.count_recent_logins_by_ip_address(db_connection, ip_address, 15) >= MAX_FAILED_LOGIN_ATTEMPTS or storage.count_recent_logins_by_email(db_connection, email, 15) >= MAX_FAILED_LOGIN_ATTEMPTS:
+        storage.add_audit(db_connection, "login_locked", target_user_id=_user_id_for_email(db_connection, email),
+                          ip=ip_address, detail=f"via {via}")
         raise AccountLockedError("Too many login attempts")
 
     # Find user by email
@@ -132,11 +183,23 @@ def login(db_connection: sqlite3.Connection, email: str, password: str, ip_addre
         crypto.verify_password(_DUMMY_HASH, password)
         # Record register attempt
         storage.record_login_attempt(db_connection, ip_address, email, 0)
+        storage.add_audit(db_connection, "login_failed", ip=ip_address, detail=f"via {via}")
         raise InvalidCredentialsError("Incorrect email or password")
-        
+
     if crypto.verify_password(user["password_hash"], password) == False:
         storage.record_login_attempt(db_connection, ip_address, email, 0)
+        storage.add_audit(db_connection, "login_failed", target_user_id=user["user_id"],
+                          ip=ip_address, detail=f"via {via}")
         raise InvalidCredentialsError("Incorrect email or password")
+
+    # Only checked AFTER the password, so this message never reveals whether an email has an account.
+    # Counted as a failed attempt, so the lockout still applies.
+    account = storage.get_user_account(db_connection, user["user_id"])
+    if account is not None and account["disabled_at"] is not None:
+        storage.record_login_attempt(db_connection, ip_address, email, 0)
+        storage.add_audit(db_connection, "login_disabled", target_user_id=user["user_id"],
+                          ip=ip_address, detail=f"via {via}")
+        raise AccountDisabledError(DISABLED_MESSAGE)
 
     # Derive the KEK by the provided password and the stored salt
     kek = crypto.derive_kek(password, user['kek_salt'])
@@ -151,6 +214,9 @@ def login(db_connection: sqlite3.Connection, email: str, password: str, ip_addre
 
     # Record login attempt as successful
     storage.record_login_attempt(db_connection, ip_address, email, 1)
+    storage.set_last_login(db_connection, user["user_id"], _now())
+    storage.add_audit(db_connection, "login_success", actor_user_id=user["user_id"],
+                      target_user_id=user["user_id"], ip=ip_address, detail=f"via {via}")
 
     # Return the session data to the caller (server code)
     # DEK stays in server memory, never stored in the DB or remembered after logout
@@ -229,6 +295,8 @@ def change_password(db_connection: sqlite3.Connection, user_id: str,
             encrypted_dek_nonce=new_dek_nonce,
         )
 
+    storage.add_audit(db_connection, "password_changed", actor_user_id=user_id, target_user_id=user_id)
+
 
 def _lock_dek_with_new_recovery_code(user_id: str, dek: bytes) -> tuple[str, bytes, bytes, bytes]:
     # Makes a new code and locks a copy of the DEK with it.
@@ -270,6 +338,8 @@ def recover_account(db_connection: sqlite3.Connection, email: str, code: str, ne
     # Same lockout as login
     if (storage.count_recent_logins_by_ip_address(db_connection, ip_address, 15) >= MAX_FAILED_LOGIN_ATTEMPTS
             or storage.count_recent_logins_by_email(db_connection, email, 15) >= MAX_FAILED_LOGIN_ATTEMPTS):
+        storage.add_audit(db_connection, "login_locked", target_user_id=_user_id_for_email(db_connection, email),
+                          ip=ip_address, detail="via recovery")
         raise AccountLockedError("Too many attempts")
 
     # Same rules as register
@@ -282,6 +352,8 @@ def recover_account(db_connection: sqlite3.Connection, email: str, code: str, ne
     if row is None or row["recovery_salt"] is None:
         crypto.derive_kek(crypto.normalize_recovery_code(code) or "dummy", crypto.new_salt())
         storage.record_login_attempt(db_connection, ip_address, email, False)
+        storage.add_audit(db_connection, "recovery_failed", target_user_id=None if row is None else row["user_id"],
+                          ip=ip_address)
         raise InvalidCredentialsError("Incorrect email or recovery code")
 
     user_id = row["user_id"]
@@ -292,7 +364,16 @@ def recover_account(db_connection: sqlite3.Connection, email: str, code: str, ne
     except InvalidTag:
         # Wrong code: the lock won't open
         storage.record_login_attempt(db_connection, ip_address, email, False)
+        storage.add_audit(db_connection, "recovery_failed", target_user_id=user_id, ip=ip_address)
         raise InvalidCredentialsError("Incorrect email or recovery code")
+
+    # Disabled accounts can't reset their password either (checked only after the code is verified)
+    account = storage.get_user_account(db_connection, user_id)
+    if account is not None and account["disabled_at"] is not None:
+        storage.record_login_attempt(db_connection, ip_address, email, False)
+        storage.add_audit(db_connection, "login_disabled", target_user_id=user_id, ip=ip_address,
+                          detail="via recovery")
+        raise AccountDisabledError(DISABLED_MESSAGE)
 
     # Lock the same DEK with the new password
     new_salt = crypto.new_salt()
@@ -314,4 +395,6 @@ def recover_account(db_connection: sqlite3.Connection, email: str, code: str, ne
         storage.update_user_recovery(db_connection, user_id, recovery_salt, locked_dek, recovery_nonce)
 
     storage.record_login_attempt(db_connection, ip_address, email, True)
+    storage.add_audit(db_connection, "recovery_used", actor_user_id=user_id, target_user_id=user_id,
+                      ip=ip_address)
     return new_code

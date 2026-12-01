@@ -60,9 +60,11 @@ def login(body: LoginBody, request: Request):
     ip_address = request.client.host if request.client else None
     with _db() as db_connection:
         try:
-            session = auth.login(db_connection, body.email, body.password, ip_address)
+            session = auth.login(db_connection, body.email, body.password, ip_address, via="extension")
         except auth.InvalidCredentialsError:
             raise HTTPException(status_code=401, detail="Incorrect email or password")
+        except auth.AccountDisabledError:
+            raise HTTPException(status_code=403, detail=auth.DISABLED_MESSAGE)
         except auth.AccountLockedError:
             raise HTTPException(
                 status_code=429,
@@ -73,10 +75,16 @@ def login(body: LoginBody, request: Request):
 
 
 @router.post("/logout")
-def logout(authorization: str | None = Header(default=None)):
+def logout(request: Request, authorization: str | None = Header(default=None)):
     token = _token(authorization)
     if token:
+        # Look up who it was first, for the activity log
+        session = sessions.get(token)
         sessions.destroy(token)
+        if session is not None:
+            ip_address = request.client.host if request.client else None
+            with _db() as db_connection:
+                auth.record_logout(db_connection, session.user_id, ip_address, via="extension")
     return {"ok": True}
 
 

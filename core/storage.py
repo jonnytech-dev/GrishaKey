@@ -52,6 +52,13 @@ def create_tables(db_connection: sqlite3.Connection) -> None:
         if column not in user_columns:
             db_connection.execute(f"ALTER TABLE users ADD COLUMN {column} BLOB")
 
+    # Migration: account status columns for admins.
+    # disabled_at is set when an admin disables the account (NULL = active)
+    # last_login_at is the last successful sign-in (NULL = never)
+    for column in ("disabled_at", "last_login_at"):
+        if column not in user_columns:
+            db_connection.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+
     # Creates the vaults table (a vault is also a group)
     # owner_id has full control of the vault
     # member_role is what every other member of the vault can do
@@ -145,6 +152,28 @@ def create_tables(db_connection: sqlite3.Connection) -> None:
             attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )"""
     )
+
+    # App-wide settings an admin can change (e.g. registration_open)
+    db_connection.execute("""
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )"""
+    )
+
+    # Activity log for admins: account events only, NEVER secrets or decrypted data
+    db_connection.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            audit_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            at             TEXT NOT NULL,
+            actor_user_id  TEXT,              -- who did it (NULL for system events)
+            action         TEXT NOT NULL,     -- e.g. login_success, login_failed, user_disabled
+            target_user_id TEXT,              -- who it was done to
+            ip             TEXT,
+            detail         TEXT               -- short plain text, NEVER secrets or decrypted data
+        )"""
+    )
+    db_connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_at ON audit_log(at)")
 
     # Commit the table creations
     db_connection.commit()
@@ -736,3 +765,146 @@ def count_recent_logins_by_ip_address(db_connection: sqlite3.Connection, ip_addr
 def count_recent_registers_by_ip_address(db_connection: sqlite3.Connection, ip_address: str, minutes: int) -> int:
     ip_count = db_connection.execute("SELECT COUNT(*) AS attempts FROM register_attempts WHERE ip_address = ? AND attempted_at > datetime('now', ?)", (ip_address, f"-{minutes} minutes")).fetchone()[0]
     return ip_count
+
+# ======================================
+# ========== APP SETTINGS ==============
+# ======================================
+
+# One app-wide setting, or the default if it was never set
+def get_setting(db_connection: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = db_connection.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return default if row is None else row["value"]
+
+# Save one app-wide setting (saves itself)
+def set_setting(db_connection: sqlite3.Connection, key: str, value: str) -> None:
+    db_connection.execute("""
+        INSERT INTO app_settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, value))
+    db_connection.commit()
+
+
+# ======================================
+# ========== AUDIT LOG =================
+# ======================================
+
+# Add one activity entry (saves itself, so never call it inside "with db_connection:")
+# detail is short plain text: NEVER passwords, codes, tokens, emails, keys, or vault data
+def add_audit(db_connection: sqlite3.Connection, action: str, actor_user_id: str | None = None,
+              target_user_id: str | None = None, ip: str | None = None, detail: str | None = None) -> None:
+    db_connection.execute("""
+        INSERT INTO audit_log (at, actor_user_id, action, target_user_id, ip, detail)
+        VALUES (datetime('now'), ?, ?, ?, ?, ?)""", (actor_user_id, action, target_user_id, ip, detail))
+    db_connection.commit()
+
+# The latest activity, newest first, with the usernames of who did it and who it was done to
+def list_audit(db_connection: sqlite3.Connection, limit: int = 200) -> list[sqlite3.Row]:
+    limit = max(1, min(int(limit), 1000))
+    return db_connection.execute("""
+        SELECT audit_log.audit_id,
+               audit_log.at,
+               audit_log.action,
+               audit_log.actor_user_id,
+               actor.username AS actor_username,
+               audit_log.target_user_id,
+               target.username AS target_username,
+               audit_log.ip,
+               audit_log.detail
+        FROM audit_log
+        LEFT JOIN users AS actor ON actor.user_id = audit_log.actor_user_id
+        LEFT JOIN users AS target ON target.user_id = audit_log.target_user_id
+        ORDER BY audit_log.at DESC, audit_log.audit_id DESC
+        LIMIT ?""", (limit,)).fetchall()
+
+
+# ======================================
+# ========== ACCOUNTS (admin) ==========
+# ======================================
+# Account information only. Nothing here selects password hashes, salts, keys, nonces,
+# wrapped keys, or recovery data.
+
+# Every account, for the admin's Users table, oldest first
+def list_users_for_admin(db_connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    return db_connection.execute("""
+        SELECT users.user_id,
+               users.username,
+               users.email,
+               users.role,
+               users.created_at,
+               users.last_login_at,
+               users.disabled_at,
+               (SELECT COUNT(*) FROM vaults WHERE vaults.owner_id = users.user_id) AS vaults_owned
+        FROM users
+        ORDER BY users.created_at, users.rowid""").fetchall()
+
+# One account's status (role, disabled), for permission checks
+def get_user_account(db_connection: sqlite3.Connection, user_id: str) -> sqlite3.Row | None:
+    return db_connection.execute("""
+        SELECT user_id, username, role, disabled_at
+        FROM users
+        WHERE user_id = ?""", (user_id,)).fetchone()
+
+# How many accounts exist
+def count_users(db_connection: sqlite3.Connection) -> int:
+    return db_connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+# How many admins exist. Active admins only, unless include_disabled is True.
+def count_admins(db_connection: sqlite3.Connection, include_disabled: bool = False) -> int:
+    if include_disabled:
+        return db_connection.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
+    return db_connection.execute(
+        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL").fetchone()[0]
+
+# The oldest active account (used to pick an admin on installs that have none)
+def get_oldest_active_user(db_connection: sqlite3.Connection) -> sqlite3.Row | None:
+    return db_connection.execute("""
+        SELECT user_id, username
+        FROM users
+        WHERE disabled_at IS NULL
+        ORDER BY created_at, rowid
+        LIMIT 1""").fetchone()
+
+# Disable (a timestamp) or enable (None) an account (no commit, caller uses "with db_connection:")
+def set_user_disabled(db_connection: sqlite3.Connection, user_id: str, disabled_at: str | None) -> bool:
+    cursor = db_connection.execute("""
+        UPDATE users SET disabled_at = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ?""", (disabled_at, user_id))
+    return cursor.rowcount == 1
+
+# Change an account's role (no commit, caller uses "with db_connection:")
+def set_user_role(db_connection: sqlite3.Connection, user_id: str, role: str) -> bool:
+    cursor = db_connection.execute("""
+        UPDATE users SET role = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ?""", (role, user_id))
+    return cursor.rowcount == 1
+
+# Remember the last successful sign-in (saves itself)
+def set_last_login(db_connection: sqlite3.Connection, user_id: str, at: str) -> None:
+    db_connection.execute("UPDATE users SET last_login_at = ? WHERE user_id = ?", (at, user_id))
+    db_connection.commit()
+
+# True if the user owns a vault that anyone else is in, or that has entries shared directly with others
+def user_owns_shared_vaults(db_connection: sqlite3.Connection, user_id: str) -> bool:
+    row = db_connection.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM vault_shares
+            JOIN vaults ON vaults.vault_id = vault_shares.vault_id
+            WHERE vaults.owner_id = ? AND vault_shares.user_id != ?
+        ) OR EXISTS (
+            SELECT 1 FROM entry_shares
+            JOIN vault_entries ON vault_entries.vault_entry_id = entry_shares.vault_entry_id
+            JOIN vaults ON vaults.vault_id = vault_entries.vault_id
+            WHERE vaults.owner_id = ? AND entry_shares.user_id != ?
+        )""", (user_id, user_id, user_id, user_id)).fetchone()
+    return bool(row[0])
+
+# Delete an account and everything it alone owns (no commit, caller uses "with db_connection:")
+# Its vaults go (their entries and shares cascade), then its sign-in attempts, then the user row
+# (its shares in other people's vaults and entries cascade; entries it created there are kept).
+def delete_user_account(db_connection: sqlite3.Connection, user_id: str) -> bool:
+    user = db_connection.execute("SELECT email FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    if user is None:
+        return False
+    db_connection.execute("DELETE FROM vaults WHERE owner_id = ?", (user_id,))
+    db_connection.execute("DELETE FROM login_attempts WHERE email = ?", (user["email"],))
+    cursor = db_connection.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+    return cursor.rowcount == 1

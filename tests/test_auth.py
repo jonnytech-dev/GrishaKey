@@ -91,9 +91,10 @@ class Test_Register:
     #     assert len(dek) == 32
     #     db_connection.close()
 
-    # New accounts are never admins
+    # New accounts are never admins (except the very first one, which becomes the admin)
     def test_register_role_is_user(self, tmp_path):
         db_connection = setup_db(tmp_path)
+        auth.register(db_connection, "first", "first@gmail.com", "c0rrect1horseb@ttery")
         auth.register(db_connection, "jon", "jon@gmail.com", "c0rrect1horseb@ttery")
         assert storage.get_user_by_email(db_connection, "jon@gmail.com")["role"] == "user"
         db_connection.close()
@@ -130,6 +131,7 @@ class Test_Login:
     # Correct email and password returns a Session for that user
     def test_login_success(self, tmp_path):
         db_connection = setup_db(tmp_path)
+        auth.register(db_connection, "first", "first@gmail.com", PASSWORD)     # first account is the admin
         user_id = auth.register(db_connection, "jon", "jon@gmail.com", PASSWORD)
 
         session = auth.login(db_connection, "jon@gmail.com", PASSWORD)
